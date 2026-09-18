@@ -292,6 +292,11 @@
           <label>Keeps<input type="text" id="pantry-f-keeps" placeholder="6 weeks refrigerated" /></label>
         </div>
         <label>Source / Recipe Link<input type="url" id="pantry-f-url" placeholder="https://" /></label>
+        <div style="margin:10px 0">
+          <div style="font-size:0.85rem;font-weight:600;margin-bottom:6px">Shopping items for this recipe</div>
+          <div id="pantry-f-ingredients-list"></div>
+          <button type="button" class="ev-form-cancel" id="pantry-f-ingredient-add" style="margin-top:4px">＋ Add ingredient</button>
+        </div>
         <label>Recipe (markdown)<textarea id="pantry-f-recipe" rows="10" placeholder="## Ingredients&#10;- 1 cup oil&#10;&#10;## Instructions&#10;1. Step one…"></textarea></label>
         <label>Notes<textarea id="pantry-f-notes" rows="3" placeholder="Tips, variations, source…"></textarea></label>
         <div class="ev-form-actions">
@@ -4219,6 +4224,42 @@ function closePantryDetail() {
   renderPantryCards();
 }
 
+function renderPantryIngredientRow(amount = '', name = '') {
+  const row = document.createElement('div');
+  row.className = 'pantry-f-ingredient-row';
+  row.style.cssText = 'display:flex;gap:6px;margin-bottom:6px';
+  row.innerHTML = `
+    <input type="text" class="pantry-f-ing-amount" placeholder="Amount" value="${amount.replace(/"/g,'&quot;')}" style="flex:0 0 90px" />
+    <input type="text" class="pantry-f-ing-name" placeholder="Item, e.g. Rice vinegar" value="${name.replace(/"/g,'&quot;')}" style="flex:1" />
+    <button type="button" class="ev-form-cancel pantry-f-ing-remove" style="flex:0 0 auto">✕</button>
+  `;
+  row.querySelector('.pantry-f-ing-remove').addEventListener('click', () => row.remove());
+  return row;
+}
+
+function renderPantryIngredientsEditor(ingredients) {
+  const list = $('pantry-f-ingredients-list');
+  list.innerHTML = '';
+  (ingredients || []).forEach(ing => {
+    list.appendChild(renderPantryIngredientRow(ing.amount || '', ing.name || ''));
+  });
+}
+
+function collectPantryIngredients() {
+  const rows = document.querySelectorAll('#pantry-f-ingredients-list .pantry-f-ingredient-row');
+  const out = [];
+  rows.forEach(row => {
+    const name = row.querySelector('.pantry-f-ing-name').value.trim();
+    const amount = row.querySelector('.pantry-f-ing-amount').value.trim();
+    if (name) out.push(amount ? { name, amount } : { name });
+  });
+  return out;
+}
+
+$('pantry-f-ingredient-add')?.addEventListener('click', () => {
+  $('pantry-f-ingredients-list').appendChild(renderPantryIngredientRow());
+});
+
 function openPantryForm(id = null) {
   _pantryEditingId = id;
   $('pantry-form-title').textContent = id ? 'Edit Pantry Recipe' : 'New Pantry Recipe';
@@ -4231,6 +4272,7 @@ function openPantryForm(id = null) {
   $('pantry-f-url').value      = r?.source_url  || '';
   $('pantry-f-recipe').value   = r?.recipe_md  || '';
   $('pantry-f-notes').value    = r?.notes      || '';
+  renderPantryIngredientsEditor(r?.ingredients);
   $('pantry-form-overlay').style.display = '';
 }
 
@@ -4249,6 +4291,7 @@ $('pantry-form-save')?.addEventListener('click', async () => {
   const source_url  = ($('pantry-f-url')?.value   || '').trim() || null;
   const recipe_md  = $('pantry-f-recipe')?.value || null;
   const notes      = $('pantry-f-notes')?.value  || null;
+  const ingredients = collectPantryIngredients();
   const status = $('pantry-form-status');
   if (!name) {
     if (status) { status.textContent = '⚠️ Name is required.'; status.style.color = 'var(--err, #c0392b)'; }
@@ -4262,7 +4305,7 @@ $('pantry-form-save')?.addEventListener('click', async () => {
       r = await fetch('/api/pantry-recipes/' + _pantryEditingId, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, category, yield_desc, keeps_desc, recipe_md, notes, source_url }),
+        body: JSON.stringify({ name, category, yield_desc, keeps_desc, recipe_md, ingredients, notes, source_url }),
       });
       if (!r.ok) throw new Error('HTTP ' + r.status);
       updated = (await r.json()).recipe;
@@ -4272,7 +4315,7 @@ $('pantry-form-save')?.addEventListener('click', async () => {
       r = await fetch('/api/pantry-recipes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, category, yield_desc, keeps_desc, recipe_md, notes, source_url }),
+        body: JSON.stringify({ name, category, yield_desc, keeps_desc, recipe_md, ingredients, notes, source_url }),
       });
       if (!r.ok) throw new Error('HTTP ' + r.status);
       updated = (await r.json()).recipe;

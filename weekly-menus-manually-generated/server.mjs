@@ -3297,6 +3297,110 @@ function buildMcpServer() {
     }
   });
 
+  const pantryIngredientSchema = z.object({
+    name: z.string().min(1),
+    amount: z.string().optional(),
+  });
+  const pantryFieldMap = {
+    name: 'name', category: 'category', yieldDesc: 'yield_desc', keepsDesc: 'keeps_desc',
+    recipeMd: 'recipe_md', ingredients: 'ingredients', notes: 'notes', sourceUrl: 'source_url',
+  };
+
+  async function findPantryRecipeId(id, name) {
+    if (id) return id;
+    const { rows } = await pool.query('SELECT id FROM pantry_recipes WHERE lower(name) = lower($1)', [name.trim()]);
+    return rows[0]?.id ?? null;
+  }
+
+  server.registerTool('list_pantry_recipes', {
+    description: "Read-only. Returns all homemade pantry recipes (condiments, sauces, spice blends made at home and kept stocked) with their ingredients, recipe markdown, and when each was last made. Call this before adding or updating one to avoid duplicates and to get exact names/ids.",
+    inputSchema: {},
+  }, async () => {
+    const { rows } = await pool.query('SELECT * FROM pantry_recipes ORDER BY category, name');
+    return toolJson({ recipes: rows });
+  });
+
+  server.registerTool('add_pantry_recipe', {
+    description: 'Add a new homemade pantry recipe (e.g. "add a pantry recipe for salsa macha"). Call list_pantry_recipes first to avoid duplicates.',
+    inputSchema: {
+      name: z.string().min(1).describe('Recipe name, e.g. "Salsa Macha"'),
+      category: z.string().optional().describe('e.g. "Condiment"'),
+      yieldDesc: z.string().optional().describe('e.g. "~1 cup"'),
+      keepsDesc: z.string().optional().describe('e.g. "6 weeks refrigerated"'),
+      recipeMd: z.string().optional().describe('Full recipe in markdown (ingredients + instructions)'),
+      ingredients: z.array(pantryIngredientSchema).optional().describe('Shopping items tied to this recipe — shown in the app as "Add to this week\'s shopping list"'),
+      notes: z.string().optional(),
+      sourceUrl: z.string().optional(),
+    },
+  }, async ({ name, category, yieldDesc, keepsDesc, recipeMd, ingredients, notes, sourceUrl }) => {
+    const { rows } = await pool.query(
+      `INSERT INTO pantry_recipes (name, category, yield_desc, keeps_desc, recipe_md, ingredients, notes, source_url)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+      [name.trim(), category || null, yieldDesc || null, keepsDesc || null,
+       recipeMd || null, JSON.stringify(ingredients || []), notes || null, sourceUrl || null],
+    );
+    return toolJson({ added: true, recipe: rows[0] });
+  });
+
+  server.registerTool('update_pantry_recipe', {
+    description: 'Update a homemade pantry recipe\'s fields (name, category, recipe text, ingredients, etc.) or mark it made today. Identify the recipe by id or exact name — call list_pantry_recipes first to confirm.',
+    inputSchema: {
+      id: z.number().optional().describe('Pantry recipe id, if known'),
+      name: z.string().min(1).optional().describe('Recipe name to match, if id is not known'),
+      updates: z.object({
+        name: z.string().optional(),
+        category: z.string().optional(),
+        yieldDesc: z.string().optional(),
+        keepsDesc: z.string().optional(),
+        recipeMd: z.string().optional(),
+        ingredients: z.array(pantryIngredientSchema).optional(),
+        notes: z.string().optional(),
+        sourceUrl: z.string().optional(),
+      }).optional().describe('Fields to change'),
+      markMade: z.boolean().optional().describe('Set true to mark this recipe as made today'),
+    },
+  }, async ({ id, name, updates, markMade }) => {
+    if (!id && !name) return toolError('Provide either id or name to identify the pantry recipe.');
+    const recipeId = await findPantryRecipeId(id, name || '');
+    if (!recipeId) {
+      return toolJson({ updated: false, reason: 'not_found', message: `Couldn't find a pantry recipe matching "${name}". Call list_pantry_recipes to see exact names.` });
+    }
+    if (markMade) {
+      const today = new Date().toISOString().slice(0, 10);
+      const { rows } = await pool.query('UPDATE pantry_recipes SET last_made = $1 WHERE id = $2 RETURNING *', [today, recipeId]);
+      return toolJson({ updated: true, recipe: rows[0] });
+    }
+    const fields = [], vals = [];
+    for (const [k, v] of Object.entries(updates || {})) {
+      const col = pantryFieldMap[k];
+      if (!col) continue;
+      fields.push(`${col} = $${fields.length + 1}`);
+      vals.push(col === 'ingredients' ? JSON.stringify(v) : v);
+    }
+    if (!fields.length) return toolError('No valid fields to update. Provide "updates" or set markMade:true.');
+    vals.push(recipeId);
+    const { rows } = await pool.query(
+      `UPDATE pantry_recipes SET ${fields.join(', ')} WHERE id = $${vals.length} RETURNING *`, vals,
+    );
+    return toolJson({ updated: true, recipe: rows[0] });
+  });
+
+  server.registerTool('delete_pantry_recipe', {
+    description: 'Permanently delete a homemade pantry recipe. Identify it by id or exact name — call list_pantry_recipes first to confirm.',
+    inputSchema: {
+      id: z.number().optional(),
+      name: z.string().min(1).optional(),
+    },
+  }, async ({ id, name }) => {
+    if (!id && !name) return toolError('Provide either id or name to identify the pantry recipe.');
+    const recipeId = await findPantryRecipeId(id, name || '');
+    if (!recipeId) {
+      return toolJson({ deleted: false, reason: 'not_found', message: `Couldn't find a pantry recipe matching "${name}".` });
+    }
+    const { rowCount } = await pool.query('DELETE FROM pantry_recipes WHERE id = $1', [recipeId]);
+    return toolJson({ deleted: rowCount > 0 });
+  });
+
   return server;
 }
 
