@@ -2152,8 +2152,10 @@ function clParseMd(md) {
       if (t.startsWith('## ')) { if (foundItem) inSummarySection = true; return; }
       if (inSummarySection) return;
       if (t.startsWith('>')) return;
-      // Emoji category header: "🥬 **PRODUCE & FRESH**" or just "**Category**"
-      const catMatch = t.match(/^(?:\S+\s+)?\*\*([^*]+)\*\*\s*$/);
+      // Emoji category header: "🥬 **PRODUCE & FRESH**" / "**Category**" (bold), or a plain
+      // all-caps line like "🥬 PRODUCE" (no bold markers).
+      const catMatch = t.match(/^(?:\S+\s+)?\*\*([^*]+)\*\*\s*$/)
+        || t.match(/^\S+\s+([A-Z][A-Z0-9&/]*(?:\s+[A-Z0-9&/]+)*)\s*$/);
       if (catMatch) { subgroup = catMatch[1].trim(); return; }
       if (!t.startsWith('- ') && !t.startsWith('* ')) return;
       const raw = t.replace(/^[-*]\s+/, '');
