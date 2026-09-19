@@ -213,6 +213,47 @@ node --import ./scripts/no-global-crypto.mjs server.mjs
 | `npm run smoke:token` | Register the smoke-probe client, print `SMOKE_CLIENT_ID` |
 | `npm run migrate` | Push on-disk files to the database — the legacy path, still the fallback |
 | `npm run prompt` | Generate the meal-plan prompt for pasting into a chat |
+| `npm test` | Unit + integration tests (below) |
+| `npm run test:watch` | Same, re-running on file changes |
+
+---
+
+## Testing
+
+```bash
+npm test
+```
+
+Runs on Node's built-in test runner (`node --test`, Node ≥20) — no extra
+dependencies. Lives in `test/`:
+
+- **`shopping-list-parser.test.mjs`** — unit tests for
+  `lib/shopping-list-parser.mjs`, the markdown → checklist-item parser. This
+  is the exact logic that broke the Live Checklist twice in September 2026
+  (see `CHANGELOG.md` 1.0.93 / 1.0.94), so these tests cover every format the
+  app has shipped: the old bold-category style, the `## Shopping List by
+  Trip` store-grouped style, and the newer plain all-caps style.
+- **`shopping-list-data-integrity.test.mjs`** — re-parses every file in
+  `shopping-lists/*.md` and asserts each one produces a non-empty item list.
+  A stale local archive, but a free regression check on every run.
+- **`shopping-list-live-data-integrity.test.mjs`** — the same check against
+  the *real* `shopping_lists` table in Postgres (the actual source of truth
+  for the current week), which is what would have caught the September
+  regression before it shipped. Needs `DATABASE_URL`/`POSTGRES_URL` (falls
+  back to `../.env.local` locally); skips itself with a clear reason if
+  neither is set, so it never blocks a contributor without DB access.
+- **`server.test.mjs`** — boots `server.mjs` as a child process and hits
+  `/health`, `/api/meta`, `/`, and a 404 route over real HTTP, to catch a
+  startup crash a pure unit test wouldn't see.
+
+`lib/shopping-list-parser.mjs` is loaded into the browser too (as an ES
+module, hung off `window.ShoppingListParser` — see the `<script
+type="module">` near the top of `index.html`), so these tests exercise the
+exact code the app ships, not a separate copy that can drift out of sync.
+
+CI runs this on every push/PR touching the app (`.github/workflows/test.yml`),
+separately from `smoke-mcp.yml`, which checks the *deployed* connector after
+a release rather than the code before it ships.
 
 ---
 

@@ -1,6 +1,6 @@
 {
   "name": "brooklyn-kitchen",
-  "version": "1.0.94",
+  "version": "1.0.95",
   "engines": {
     "node": ">=20"
   },
@@ -11,6 +11,8 @@
     "smoke:mcp": "node --env-file=../.env.local scripts/smoke-mcp.mjs",
     "smoke:mcp:ci": "node scripts/smoke-mcp.mjs",
     "smoke:token": "node --env-file=../.env.local scripts/create-smoke-token.mjs",
+    "test": "node --test",
+    "test:watch": "node --test --watch",
     "migrate": "node scripts/migrate-to-db.mjs",
     "migrate:ideas": "node --env-file=../.env.local scripts/create-meal-ideas-tables.mjs"
   },

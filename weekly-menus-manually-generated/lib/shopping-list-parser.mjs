@@ -1,0 +1,211 @@
+// Pure parsing logic for turning a week's shopping-list markdown into the
+// item list the Live Checklist renders. No DOM, no fetch, no module-level
+// state — everything the parser needs comes in through arguments, so it can
+// be unit tested directly (see test/shopping-list-parser.test.mjs) and
+// exercised against every file in shopping-lists/ as a data-integrity check
+// (see test/shopping-list-data-integrity.test.mjs).
+//
+// This is loaded into the browser too (index.html imports it as an ES
+// module and hangs it off `window.ShoppingListParser`) so the app runs the
+// exact same code this file's tests cover — no separate copy to drift out
+// of sync with what actually ships.
+
+export function clNorm(text) {
+  // The /i flag matters: without it this strips every UPPERCASE letter (not
+  // just punctuation) as if it weren't alphanumeric, silently mangling any
+  // name that isn't already lowercase (e.g. "Ground Beef" -> "round eef").
+  // server.mjs keeps its own mirror of this function (clNormServer) with the
+  // same /i flag, and comments that the two must stay in sync for
+  // edit_shopping_list_item's item-index matching to work — that comment is
+  // the tell that this needs to match, not drift.
+  return text
+    .replace(/\*?\(.*?\)\*?/g, '')
+    .replace(/\s*—.*$/, '')
+    .replace(/[^a-z0-9\s]/gi, ' ')
+    .toLowerCase().trim().replace(/\s+/g, ' ');
+}
+
+export function clNormMeal(meal) {
+  // If item spans multiple meals (e.g. "Persian Kofta Bowls / Lomo Saltado"), take first
+  meal = meal.split(/\s*\/\s*/)[0];
+  // Also take first from " + " separated list for grouping purposes
+  meal = meal.split(/\s*\+\s*/)[0];
+  // Strip trailing single-word fillers after " & " (e.g. "Grilled Cheese & Soup")
+  meal = meal.replace(/\s*&\s+(\S+)\s*$/, (match, w) => {
+    const fillers = ['soup', 'side', 'sides', 'extra', 'extras', 'sauce', 'dessert', 'drink', 'snack', 'topping', 'toppings'];
+    return fillers.includes(w.toLowerCase()) ? '' : match;
+  });
+  // Strip trailing adjectival suffixes (e.g. "Simple Maggi Beef Ribs side")
+  meal = meal.replace(/\s+(side|sides|extra|extras|addition|topping|toppings)\s*$/i, '');
+  return meal.trim();
+}
+
+// Parse a raw meal string like "Seattle Dogs + Pancit Bihon" or "Maggi Ribs (kale chips)"
+// into an array of { display, nameForLink } objects for rendering as chips.
+export function clParseMeals(rawMeal) {
+  if (!rawMeal) return [];
+  const parts = rawMeal.split(/\s*[+/]\s*/);
+  return parts.map(part => {
+    part = part.trim();
+    if (!part) return null;
+    const nameForLink = part.replace(/\s*\([^)]*\)\s*$/, '').trim();
+    return { display: part, nameForLink };
+  }).filter(Boolean);
+}
+
+// Look up a fallback price for an item that had no inline $amount, checking
+// persisted master prices first (exact, then prefix match) and falling back
+// to the price map built from this week's own markdown.
+function lookupPrice(name, priceMap, persistedPrices) {
+  const norm = clNorm(name);
+  if (persistedPrices[norm] != null) return persistedPrices[norm];
+  const words = norm.split(' ').filter(Boolean);
+  for (let len = Math.min(words.length, 4); len >= 1; len--) {
+    const prefix = words.slice(0, len).join(' ');
+    if (prefix.length < 3) continue;
+    for (const [k, p] of Object.entries(persistedPrices)) {
+      if (k.split(' ').slice(0, len).join(' ') === prefix) return p;
+    }
+  }
+  for (let len = Math.min(words.length, 4); len >= 1; len--) {
+    const prefix = words.slice(0, len).join(' ');
+    if (prefix.length < 3) continue;
+    for (const [k, p] of Object.entries(priceMap)) {
+      if (k.split(' ').slice(0, len).join(' ') === prefix) return p;
+    }
+  }
+  return null;
+}
+
+/**
+ * Parse a week's shopping-list markdown into checklist items.
+ *
+ * @param {string} md - the full shopping-list markdown
+ * @param {{persistedPrices?: Record<string, number>}} [opts]
+ * @returns {{items: object[], priceMap: Record<string, number>, hasStoreSections: boolean}}
+ */
+export function parseShoppingList(md, opts = {}) {
+  const persistedPrices = opts.persistedPrices || {};
+  const priceMap = {};
+  const items = [];
+  const mealMap = {};
+  const rawMealMap = {}; // raw (unsimplified) meal text keyed by normalised item name
+
+  // Build price+meal map from the detailed section (before ## Shopping List by Trip)
+  const detailed = md.split(/^## Shopping List by Trip/m)[0];
+  detailed.split('\n').forEach(line => {
+    const t = line.trim();
+    if (!t.startsWith('- ') && !t.startsWith('* ')) return;
+    // Matches both the current documented format
+    // ("Item — Meal — qty unit — $unit — $total") and the older bold-total format
+    // ("Item — Meal — ~$unit ea — **~$total**") — take the LAST $amount on the
+    // line as the price either way, since that's always the line total.
+    const lm = t.match(/^[-*]\s+(.+?)\s*—\s*([^—]+?)\s*—/);
+    if (!lm) return;
+    const k = clNorm(lm[1]);
+    const meal = lm[2].trim();
+    const priceMatches = [...t.matchAll(/\$([\d.]+)/g)];
+    const p = priceMatches.length ? parseFloat(priceMatches[priceMatches.length - 1][1]) : NaN;
+    if (k) {
+      // Same normalized item name can appear on more than one line when a shared
+      // ingredient is broken out per-meal instead of combined into one line — sum
+      // those instances instead of letting the later line silently overwrite the earlier one.
+      if (!isNaN(p)) priceMap[k] = (priceMap[k] || 0) + p;
+      mealMap[k] = clNormMeal(meal);
+      rawMealMap[k] = rawMealMap[k] ? `${rawMealMap[k]} + ${meal}` : meal; // keep raw for multi-meal display
+    }
+  });
+
+  // Parse store-grouped items from ## Shopping List by Trip
+  const tripMatch = md.match(/## Shopping List by Trip([\s\S]*)/);
+  const hasStoreSections = !!tripMatch;
+
+  if (!tripMatch) {
+    // Fallback: event-style shopping list with emoji+bold category headers and bullet items
+    // Ignore any ## section headers that come after items (like "## Shopping by Store" or
+    // "## Totals", which hold summaries, not individual items). A "## " heading before any
+    // items have been found is the document's own title line, not a trailing summary — don't
+    // let it swallow the whole list.
+    let subgroup = '';
+    let inSummarySection = false;
+    let foundItem = false;
+    md.split('\n').forEach(line => {
+      const t = line.trim();
+      if (!t || t === '---') return;
+      if (t.startsWith('## ')) { if (foundItem) inSummarySection = true; return; }
+      if (inSummarySection) return;
+      if (t.startsWith('>')) return;
+      // Emoji category header: "🥬 **PRODUCE & FRESH**" / "**Category**" (bold), or a plain
+      // all-caps line like "🥬 PRODUCE" (no bold markers).
+      const catMatch = t.match(/^(?:\S+\s+)?\*\*([^*]+)\*\*\s*$/)
+        || t.match(/^\S+\s+([A-Z][A-Z0-9&/]*(?:\s+[A-Z0-9&/]+)*)\s*$/);
+      if (catMatch) { subgroup = catMatch[1].trim(); return; }
+      if (!t.startsWith('- ') && !t.startsWith('* ')) return;
+      const raw = t.replace(/^[-*]\s+/, '');
+      if (!raw) return;
+      // displayName = text before " — ", strip italic sub notes like *(sub: ...)*
+      const displayName = raw.replace(/\s*—.*$/, '').replace(/\s*\*\(.*?\)\*/g, '').trim();
+      // Extract meal from the line: text between first and second " — " that starts with a letter
+      const mealFromLine = raw.match(/—\s*([A-Za-z][^—]{0,80}?)\s*—/)?.[1]?.trim() || '';
+      const rawMealStr = mealFromLine || rawMealMap[clNorm(displayName)] || '';
+      // Extract qty from first parenthetical (e.g. "Ground beef (1 lb)" -> qtyN=1, unit="lb")
+      const qtyMatch = raw.match(/\(([^)]+)\)/);
+      const qtyStr = qtyMatch ? qtyMatch[1] : '';
+      const qtyNumM = qtyStr.match(/(\d+\.?\d*)/);
+      const qtyN = qtyNumM ? parseFloat(qtyNumM[1]) : 1;
+      const unit = qtyStr.replace(/^[\d.\s–—~-]+/, '').match(/^([\w]+)/)?.[1] || '';
+      // Extract price: take the last $amount on the line (handles trailing bold totals like "~$3.00 ea — **~$6.00**")
+      const priceMatches = [...raw.matchAll(/\$([\d.]+)/g)];
+      const price = priceMatches.length ? parseFloat(priceMatches[priceMatches.length - 1][1]) : lookupPrice(displayName, priceMap, persistedPrices);
+      const unitCost = (price != null && qtyN > 0) ? price / qtyN : null;
+      items.push({ name: raw, displayName, qtyStr, qtyN, unit, unitCost, price,
+        meal: clNormMeal(rawMealStr), meals: clParseMeals(rawMealStr), store: 'Groceries', subgroup });
+      foundItem = true;
+    });
+    return { items, priceMap, hasStoreSections };
+  }
+
+  const seenNames = new Set();
+  tripMatch[1].split(/\n### /).filter(Boolean).forEach(block => {
+    const lines = block.split('\n');
+    const store = lines[0].trim();
+    let subgroup = '';
+    lines.slice(1).forEach(line => {
+      const t = line.trim();
+      // Detect **Category** or **— Category —** subgroup headers
+      const sgMatch = t.match(/^\*\*(?:—\s*)?([^*]+?)(?:\s*—)?\*\*$/);
+      if (sgMatch && !t.startsWith('- ') && !t.startsWith('* ')) {
+        subgroup = sgMatch[1].trim();
+        return;
+      }
+      if (!t.startsWith('- ') && !t.startsWith('* ')) return;
+      const name = t.replace(/^[-*]\s+/, '').trim();
+      if (name.startsWith('*(')) return;
+      const clean = name.replace(/\s*\*?\(.*?\)\*?/g, '').replace(/\s*—.*$/, '').trim();
+      const normClean = clNorm(clean);
+      // Extract qty from first parenthetical (e.g. "Eggs (1 dozen)" → qtyN=1, unit="dozen")
+      const qtyMatch = name.match(/\(([^)]+)\)/);
+      const qtyStr = qtyMatch ? qtyMatch[1] : '';
+      // Take first number in range like "2–3"
+      const qtyNumM = qtyStr.match(/(\d+\.?\d*)/);
+      const qtyN = qtyNumM ? parseFloat(qtyNumM[1]) : 1;
+      // Unit: first word(s) after the number
+      const unit = qtyStr.replace(/^[\d.\s–—~-]+/, '').match(/^([\w]+)/)?.[1] || '';
+      // Display name: clean name without parenthetical or meal annotation
+      const displayName = name.replace(/\s*\(.*?\)/g, '').replace(/\s*—.*$/, '').trim();
+      // Extract meal directly from the line (e.g. "Beef short ribs — Maggi Ribs") falling back to map
+      const mealFromLine = name.match(/—\s*(.+)$/)?.[1]?.trim() || '';
+      const rawMealStr = mealFromLine || rawMealMap[normClean] || '';
+      const price = lookupPrice(clean, priceMap, persistedPrices);
+      const unitCost = (price != null && qtyN > 0) ? price / qtyN : null;
+      if (seenNames.has(normClean)) return; // skip duplicate from alt-store sections
+      seenNames.add(normClean);
+      items.push({ name, displayName, qtyStr, qtyN, unit, unitCost, price,
+        meal: clNormMeal(rawMealStr) || mealMap[normClean] || '',
+        meals: clParseMeals(rawMealStr),
+        store, subgroup });
+    });
+  });
+
+  return { items, priceMap, hasStoreSections };
+}

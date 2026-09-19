@@ -1,0 +1,206 @@
+import { test, describe } from 'node:test';
+import assert from 'node:assert/strict';
+import { parseShoppingList, clNorm, clNormMeal, clParseMeals } from '../lib/shopping-list-parser.mjs';
+
+describe('parseShoppingList — plain-caps category format (regression: blank checklist)', () => {
+  // This is the exact shape that shipped 2026-09 and broke the Live
+  // Checklist twice: an "## " title line before any items (bug #1, fixed in
+  // 8f0650f) and plain all-caps "🥬 PRODUCE" headers instead of bold ones
+  // (bug #2, fixed in b35b347).
+  const md = `## Shopping List — Week of Sep 22, 2026 — $185.17
+
+🥬 PRODUCE
+- Scallions — Hot Pot — 1 bunch — $1.29 — $1.29
+- Shiitake mushrooms — Hot Pot — 1 pack — $3.49 — $3.49
+
+Category Subtotal: $84.59
+
+---
+
+🥩 REFRIGERATED / PROTEIN
+- Cheddar cheese, sliced — Beef Sliders — 8 oz — $3.49 — $3.49
+
+Category Subtotal: $24.45
+
+---
+**Total: $185.17**`;
+
+  test('does not go blank on a leading H2 title line', () => {
+    const { items } = parseShoppingList(md);
+    assert.equal(items.length, 3);
+  });
+
+  test('recognizes plain all-caps headers as subgroups', () => {
+    const { items } = parseShoppingList(md);
+    assert.equal(items.find(i => i.displayName === 'Scallions').subgroup, 'PRODUCE');
+    assert.equal(items.find(i => i.displayName === 'Cheddar cheese, sliced').subgroup, 'REFRIGERATED / PROTEIN');
+  });
+
+  test('takes the last $amount on the line as price (the line total)', () => {
+    const { items } = parseShoppingList(md);
+    assert.equal(items.find(i => i.displayName === 'Shiitake mushrooms').price, 3.49);
+  });
+
+  test('is not organized by store ("### Store" trip sections)', () => {
+    const { hasStoreSections } = parseShoppingList(md);
+    assert.equal(hasStoreSections, false);
+  });
+});
+
+describe('parseShoppingList — bold-category format (older weeks)', () => {
+  const md = `# Shopping List — Aug 3–7, 2026
+
+> Spaghetti, wings & artichokes.
+
+---
+
+🥩 **MEAT & SEAFOOD**
+
+- Ground beef (1 lb) — Mon spaghetti — ~$6.00
+- Beef short ribs (2 lb) — Wed Maggi ribs — ~$14.00
+
+Meat & Seafood Subtotal: **~$20.00**
+
+---
+
+🥬 **PRODUCE**
+
+- Lemon (1) — ~$0.75
+
+Produce Subtotal: **~$0.75**
+
+---
+
+**Estimated Total: ~$20.75**`;
+
+  test('parses all items across bold-category sections', () => {
+    const { items } = parseShoppingList(md);
+    assert.equal(items.length, 3);
+  });
+
+  test('extracts quantity and unit from a leading parenthetical', () => {
+    // displayName in this format keeps the parenthetical (only the
+    // "meal" — everything after " — " — is stripped); qtyN/unit are parsed
+    // from it separately.
+    const { items } = parseShoppingList(md);
+    const beef = items.find(i => i.displayName === 'Ground beef (1 lb)');
+    assert.ok(beef, 'expected a "Ground beef (1 lb)" item');
+    assert.equal(beef.qtyN, 1);
+    assert.equal(beef.unit, 'lb');
+  });
+
+  test('strips the ~ and takes the price after the last dash', () => {
+    const { items } = parseShoppingList(md);
+    assert.equal(items.find(i => i.displayName === 'Ground beef (1 lb)').price, 6.00);
+  });
+
+  test('a trailing "## " (H1 here, but same idea) heading after items does not affect parsing', () => {
+    // The doc's own H1 title comes before any items, and no "## " heading
+    // ever appears, so subgroup grouping should still work end-to-end.
+    const { items } = parseShoppingList(md);
+    assert.equal(items.find(i => i.displayName === 'Lemon (1)').subgroup, 'PRODUCE');
+  });
+});
+
+describe('parseShoppingList — "## Shopping List by Trip" store format', () => {
+  const md = `## Shopping List by Trip
+
+### Trader Joe's
+
+**Produce**
+
+- Eggs (1 dozen) — Mon omelets — $4.00
+
+### Costco
+
+- Paper towels (1 pack) — household — $12.00
+`;
+
+  test('groups items under their store', () => {
+    const { items, hasStoreSections } = parseShoppingList(md);
+    assert.equal(hasStoreSections, true);
+    assert.equal(items.find(i => i.displayName === 'Eggs').store, "Trader Joe's");
+    assert.equal(items.find(i => i.displayName === 'Paper towels').store, 'Costco');
+  });
+
+  test('captures a bold subgroup header inside a store section', () => {
+    const { items } = parseShoppingList(md);
+    assert.equal(items.find(i => i.displayName === 'Eggs').subgroup, 'Produce');
+  });
+
+  test('deduplicates the same item repeated across store sections', () => {
+    const dupeMd = `## Shopping List by Trip
+
+### Store A
+- Eggs (1 dozen) — Mon omelets — $4.00
+
+### Store B
+- Eggs (1 dozen) — Mon omelets — $4.00
+`;
+    const { items } = parseShoppingList(dupeMd);
+    assert.equal(items.length, 1);
+  });
+});
+
+describe('parseShoppingList — edge cases', () => {
+  test('empty markdown produces an empty item list, not an error', () => {
+    const { items } = parseShoppingList('');
+    assert.deepEqual(items, []);
+  });
+
+  test('markdown with no bullet items produces an empty item list', () => {
+    const { items } = parseShoppingList('# Shopping List\n\nNothing to buy this week.');
+    assert.deepEqual(items, []);
+  });
+
+  test('a "## " summary heading after items truncates everything after it', () => {
+    const md = `**GROCERIES**
+
+- Milk — weekly — $4.00
+
+## Totals
+
+- This should not be parsed as an item — $999.00`;
+    const { items } = parseShoppingList(md);
+    assert.equal(items.length, 1);
+    assert.equal(items[0].displayName, 'Milk');
+  });
+
+  test('falls back to a persisted master price when the line has no $amount', () => {
+    const md = `**PANTRY**
+
+- Rice`;
+    const { items } = parseShoppingList(md, { persistedPrices: { rice: 2.5 } });
+    assert.equal(items[0].price, 2.5);
+  });
+});
+
+describe('clNorm / clNormMeal / clParseMeals', () => {
+  test('clNorm lowercases and strips punctuation, parens, and trailing meal notes', () => {
+    assert.equal(clNorm('Ground Beef (1 lb) — Mon spaghetti'), 'ground beef');
+  });
+
+  test('clNormMeal takes the first of a "+" or "/" separated meal list', () => {
+    assert.equal(clNormMeal('Seattle Dogs + Pancit Bihon'), 'Seattle Dogs');
+    assert.equal(clNormMeal('Persian Kofta Bowls / Lomo Saltado'), 'Persian Kofta Bowls');
+  });
+
+  test('clNormMeal strips a trailing filler word after "&"', () => {
+    assert.equal(clNormMeal('Grilled Cheese & Soup'), 'Grilled Cheese');
+  });
+
+  test('clNormMeal keeps a non-filler word after "&"', () => {
+    assert.equal(clNormMeal('Rice & Beans'), 'Rice & Beans');
+  });
+
+  test('clParseMeals splits on "+"/"/" and strips trailing parenthetical notes', () => {
+    assert.deepEqual(clParseMeals('Seattle Dogs + Pancit Bihon (kale chips)'), [
+      { display: 'Seattle Dogs', nameForLink: 'Seattle Dogs' },
+      { display: 'Pancit Bihon (kale chips)', nameForLink: 'Pancit Bihon' },
+    ]);
+  });
+
+  test('clParseMeals returns an empty array for an empty string', () => {
+    assert.deepEqual(clParseMeals(''), []);
+  });
+});

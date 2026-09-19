@@ -3,6 +3,36 @@
 All notable changes to this app are recorded here, one entry per version bump
 in `package.json` (shown in the footer of the app and at `/api/meta`).
 
+## 1.0.95 — 2026-09-19
+
+### Added
+- Unit and integration test suite (`test/`, run with `npm test` — Node's
+  built-in test runner, no new dependencies). See the "Testing" section in
+  `README.md` for what each file covers. Extracted the Live Checklist's
+  markdown parser out of `index.html` into `lib/shopping-list-parser.mjs`, a
+  pure module with no DOM/fetch dependencies, so it can be unit tested
+  directly; `index.html` now loads it as an ES module (`window.ShoppingListParser`)
+  instead of keeping its own copy of the logic, closing off the exact kind of
+  drift that caused the 1.0.93/1.0.94 regressions. Added a data-integrity
+  test that re-parses every archived `shopping-lists/*.md` file and — more
+  importantly — a live-data integrity test that re-parses the current
+  `shopping_lists` rows straight out of Postgres, which is what would have
+  caught last week's blank-checklist bug before it shipped.
+- CI workflow (`.github/workflows/test.yml`) running the suite on every
+  push/PR that touches the app, separate from `smoke-mcp.yml` (which checks
+  the deployed connector after a release, not the code before it ships).
+
+### Fixed
+- `clNorm()` (item-name normalization, used for price lookups, dedup, and
+  rename matching) was silently stripping every UPPERCASE letter as if it
+  weren't alphanumeric — e.g. `"Ground Beef"` normalized to `"round eef"` —
+  because its character-class regex ran before `.toLowerCase()` and was
+  missing the `/i` flag. `server.mjs` keeps its own mirror of this function
+  (`clNormServer`, explicitly commented as needing to match) and already had
+  the `/i` flag, so the two had quietly drifted apart. Found while writing
+  the unit tests above; fixed by adding `/i` in `lib/shopping-list-parser.mjs`
+  so both copies agree again.
+
 ## 1.0.94 — 2026-09-19
 
 ### Fixed

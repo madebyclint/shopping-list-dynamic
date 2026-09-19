@@ -1,0 +1,43 @@
+name: Unit & integration tests
+
+# Runs the fast local test suite (test/) on every change to the app: parser
+# unit tests, the shopping-lists/*.md data-integrity check, and a server
+# boot/HTTP smoke test. Complements smoke-mcp.yml, which checks the
+# deployed connector after a release — this one checks the code before it
+# ships.
+#
+# If a DATABASE_URL secret is configured on this repo, the live-data
+# integrity test also re-parses the most recent weeks straight out of
+# Postgres (the exact bug class that shipped in 1.0.93/1.0.94 — see
+# CHANGELOG.md). Without that secret it skips itself with a clear reason;
+# it is not required for this workflow to pass.
+
+on:
+  pull_request:
+    paths:
+      - 'weekly-menus-manually-generated/**'
+      - '.github/workflows/test.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'weekly-menus-manually-generated/**'
+      - '.github/workflows/test.yml'
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: weekly-menus-manually-generated
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run tests
+        run: npm test
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
