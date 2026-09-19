@@ -3,7 +3,7 @@
 All notable changes to this app are recorded here, one entry per version bump
 in `package.json` (shown in the footer of the app and at `/api/meta`).
 
-## 1.0.90 — 2026-09-19
+## 1.0.91 — 2026-09-19
 
 ### Fixed
 - Live Checklist rendered blank for shopping lists whose markdown opens with an
