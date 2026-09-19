@@ -2139,13 +2139,17 @@ function clParseMd(md) {
   _clHasStoreSections = !!tripMatch;
   if (!tripMatch) {
     // Fallback: event-style shopping list with emoji+bold category headers and bullet items
-    // Ignore any ## section headers (like "## Shopping by Store" which has summaries, not individual items)
+    // Ignore any ## section headers that come after items (like "## Shopping by Store" or
+    // "## Totals", which hold summaries, not individual items). A "## " heading before any
+    // items have been found is the document's own title line, not a trailing summary — don't
+    // let it swallow the whole list.
     let subgroup = '';
     let inSummarySection = false;
+    let foundItem = false;
     md.split('\n').forEach(line => {
       const t = line.trim();
       if (!t || t === '---') return;
-      if (t.startsWith('## ')) { inSummarySection = true; return; }
+      if (t.startsWith('## ')) { if (foundItem) inSummarySection = true; return; }
       if (inSummarySection) return;
       if (t.startsWith('>')) return;
       // Emoji category header: "🥬 **PRODUCE & FRESH**" or just "**Category**"
@@ -2171,6 +2175,7 @@ function clParseMd(md) {
       const unitCost = (price != null && qtyN > 0) ? price / qtyN : null;
       _clItems.push({ name: raw, displayName, qtyStr, qtyN, unit, unitCost, price,
         meal: clNormMeal(rawMealStr), meals: clParseMeals(rawMealStr), store: 'Groceries', subgroup });
+      foundItem = true;
     });
     return;
   }
