@@ -19,8 +19,8 @@
   <!-- Shared with test/: the exact shopping-list markdown parser the unit tests
        cover, hung off window so the classic script below can call into it. -->
   <script type="module">
-    import { parseShoppingList, clNorm } from './lib/shopping-list-parser.mjs';
-    window.ShoppingListParser = { parseShoppingList, clNorm };
+    import { parseShoppingList, clNorm, xrayOnList } from './lib/shopping-list-parser.mjs';
+    window.ShoppingListParser = { parseShoppingList, clNorm, xrayOnList };
   </script>
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -260,6 +260,7 @@
         <label>Prep Timeline (markdown)<textarea id="ev-f-prep" rows="5" placeholder="## Day Before&#10;- [ ] Task…"></textarea></label>
         <label>Packing List (markdown)<textarea id="ev-f-packing" rows="5" placeholder="## Gear&#10;- [ ] Tent&#10;## Food…"></textarea></label>
         <label>Notes<textarea id="ev-f-notes" rows="3" placeholder="Any extra notes…"></textarea></label>
+        <label>Ingredient X-Ray (JSON)<textarea id="ev-f-xray" rows="5" spellcheck="false" style="font-family:monospace;font-size:0.8rem" placeholder='{ "meals": [{ "name": "Chicken Inasal", "emoji": "🍗", "buy_these": ["Chicken thighs"], "pantry": ["Salt"] }] }'></textarea></label>
         <div class="ev-form-actions">
           <button class="ev-form-cancel" id="ev-form-cancel">Cancel</button>
           <button class="ev-form-save" id="ev-form-save">Save Event</button>
@@ -2966,6 +2967,9 @@ $('checklistBtn').addEventListener('click', () => openChecklist({ listText: _wee
 
 // ── X-Ray feature ────────────────────────────────────────────────────────────
 let _xrayData = null;
+// Set while the drawer shows an event's X-Ray: { evId, extras } where extras
+// are the event checklist's ad-hoc item names. null = the weekly X-Ray.
+let _xrayEvent = null;
 
 $('xrayBtn').addEventListener('click', openXray);
 $('xrayCloseBtn').addEventListener('click', closeXray);
@@ -2980,12 +2984,14 @@ $('xray-body').addEventListener('click', e => {
   if (!btn) return;
   const item = btn.dataset.item;
   const action = btn.dataset.xrayAction;
+  if (_xrayEvent) { evXrayAction(btn, action, item); return; }
   if (action === 'add') xrayPushToChecklist(btn, item);
   else if (action === 'pantry') xrayMoveToPantry(parseInt(btn.dataset.mealIdx, 10), item);
   else if (action === 'list') xrayMoveToList(parseInt(btn.dataset.mealIdx, 10), item);
 });
 
 function openXray() {
+  _xrayEvent = null;
   $('xray-drawer').classList.add('open');
   $('list-md-content').classList.add('xray-dimmed');
   document.querySelector('#xray-drawer .xray-header h3').innerHTML = '&#x1F52C; Ingredient X-Ray';
@@ -3000,6 +3006,73 @@ function openXray() {
 function closeXray() {
   $('xray-drawer').classList.remove('open');
   $('list-md-content').classList.remove('xray-dimmed');
+  $('ev-subtab-shopping')?.classList.remove('xray-dimmed');
+  _xrayEvent = null;
+}
+
+// ── Event X-Ray ──────────────────────────────────────────────────────────────
+// Same drawer and rendering as the weekly X-Ray, but data comes from the event
+// (ev.xray / ev.shopping_list_md) and every action goes through the server,
+// which mirrors it onto the event checklist (cart_state "event:<id>") — the
+// page's _clState may belong to a different list entirely.
+async function openEventXray(evId) {
+  const ev = _evEvents.find(e => e.id === evId);
+  if (!ev?.xray) return;
+  _xrayEvent = { evId, extras: [] };
+  $('xray-drawer').classList.add('open');
+  $('ev-subtab-shopping')?.classList.add('xray-dimmed');
+  document.querySelector('#xray-drawer .xray-header h3').innerHTML = `&#x1F52C; ${escapeHtmlLite(ev.name)} X-Ray`;
+  renderXray(ev.xray, ev.shopping_list_md || '', []);
+  const state = await clLoadFromDB(`event:${evId}`);
+  if (_xrayEvent?.evId !== evId) return; // drawer closed or switched meanwhile
+  evXrayApplyState(evId, state);
+}
+
+function escapeHtmlLite(s) {
+  return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+// Adopt the event checklist state the server just wrote: re-render the drawer,
+// and overwrite the local copy — openChecklist() prefers whichever of local/DB
+// has more checked items, so a stale local copy would undo an uncheck.
+function evXrayApplyState(evId, state) {
+  if (!state) return;
+  try { localStorage.setItem('bk-cart-event:' + evId, JSON.stringify(state)); } catch { /* private mode */ }
+  if (_clWeekKey === `event:${evId}` && $('checklist-overlay')?.classList.contains('show')) return; // SSE refreshes it
+  const ev = _evEvents.find(e => e.id === evId);
+  if (!ev || _xrayEvent?.evId !== evId) return;
+  _xrayEvent.extras = (state.x || []).map(it => it.n);
+  renderXray(ev.xray, ev.shopping_list_md || '', _xrayEvent.extras);
+}
+
+async function evXrayAction(btn, action, item) {
+  const { evId } = _xrayEvent;
+  btn.disabled = true;
+  try {
+    let r;
+    if (action === 'add') {
+      r = await fetch(`/api/special-events/${evId}/checklist-item`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: item }),
+      });
+    } else {
+      r = await fetch(`/api/special-events/${evId}/xray-move`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mealIdx: parseInt(btn.dataset.mealIdx, 10), item, direction: action === 'pantry' ? 'toPantry' : 'toList' }),
+      });
+    }
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const data = await r.json();
+    if (data.event) {
+      const idx = _evEvents.findIndex(e => e.id === evId);
+      if (idx >= 0) _evEvents[idx] = data.event;
+    }
+    evXrayApplyState(evId, data.state);
+  } catch (err) {
+    console.error('event X-Ray action failed:', err);
+    btn.disabled = false;
+    alert('Could not save that X-Ray change.');
+  }
 }
 
 function xrayPushToChecklist(btn, name) {
@@ -3132,15 +3205,16 @@ function xrayCheck(item, listText) {
   return tokens.length > 0 && tokens.some(t => haystack.includes(t));
 }
 
-function renderXray(data, listText) {
+function renderXray(data, listText, extras) {
   listText = (listText != null) ? listText : (_listText || '');
+  const extraNames = extras || (_clState?.x || []).map(c => c.n);
   let totalFound = 0, totalMissing = 0, totalPantry = 0;
   let html = '';
 
   (data.meals || []).forEach((meal, mealIdx) => {
     const found = [], missing = [];
     (meal.buy_these || []).forEach(item => {
-      const addedAsCustom = (_clState?.x || []).some(c => c.n === item);
+      const addedAsCustom = extraNames.includes(item);
       if (xrayCheck(item, listText) || addedAsCustom) found.push(item);
       else missing.push(item);
     });
@@ -3150,7 +3224,7 @@ function renderXray(data, listText) {
     totalPantry += pantry.length;
 
     html += `<div class="xray-meal-card">
-      <div class="xray-meal-title">${meal.emoji || ''} ${meal.name} <span style="opacity:0.6;font-weight:400">&#x2014; ${meal.day}</span></div>`;
+      <div class="xray-meal-title">${meal.emoji || ''} ${meal.name}${meal.day ? ` <span style="opacity:0.6;font-weight:400">&#x2014; ${meal.day}</span>` : ''}</div>`;
     if (found.length) {
       html += `<div class="xray-section-label">&#x2705; On the list (${found.length})</div>`;
       found.forEach(i => html += `<div class="xray-item"><span class="xray-icon">&#x2705;</span><span class="xray-item-name">${i}</span><button class="xray-move-btn" data-xray-action="pantry" data-meal-idx="${mealIdx}" data-item="${xrayAttr(i)}" title="Move to pantry skip list">&darr; pantry</button></div>`);
@@ -3524,7 +3598,10 @@ function renderEvSubtab(subtab, ev) {
   const panel = $('ev-subtab-' + subtab);
   if (subtab === 'shopping') {
     if (ev.shopping_list_md) {
-      panel.innerHTML = `<button class="lt-save-btn" style="margin-bottom:1rem" onclick="openEventChecklist(${ev.id})">📋 Open Live Checklist</button><div class="md-content"></div>`;
+      const xrayBtn = ev.xray?.meals?.length
+        ? ` <button class="list-btn list-btn-xray" style="margin-bottom:1rem" onclick="openEventXray(${ev.id})">&#x1F52C; X-Ray</button>`
+        : '';
+      panel.innerHTML = `<button class="lt-save-btn" style="margin-bottom:1rem" onclick="openEventChecklist(${ev.id})">📋 Open Live Checklist</button>${xrayBtn}<div class="md-content"></div>`;
       renderMD(panel.querySelector('.md-content'), ev.shopping_list_md);
     } else {
       panel.innerHTML = '<div class="ev-empty">No shopping list added yet.</div>';
@@ -3842,6 +3919,7 @@ function openEventForm(evId = null) {
   $('ev-f-prep').value     = ev?.prep_md           || '';
   $('ev-f-packing').value  = ev?.packing_list_md  || '';
   $('ev-f-notes').value    = ev?.notes            || '';
+  $('ev-f-xray').value     = ev?.xray ? JSON.stringify(ev.xray, null, 2) : '';
   $('ev-form-overlay').style.display = '';
 }
 
@@ -3883,6 +3961,17 @@ $('ev-form-save')?.addEventListener('click', async () => {
     if (status) { status.textContent = '⚠️ Name and date are required.'; status.style.color = 'var(--err, #c0392b)'; }
     return;
   }
+  let xray = null;
+  const xrayText = ($('ev-f-xray')?.value || '').trim();
+  if (xrayText) {
+    try {
+      xray = JSON.parse(xrayText);
+      if (!Array.isArray(xray?.meals)) throw new Error('missing "meals" array');
+    } catch (err) {
+      if (status) { status.textContent = `⚠️ Ingredient X-Ray isn't valid JSON (${err.message}).`; status.style.color = 'var(--err, #c0392b)'; }
+      return;
+    }
+  }
   const btn = $('ev-form-save');
   btn.disabled = true;
   try {
@@ -3891,7 +3980,7 @@ $('ev-form-save')?.addEventListener('click', async () => {
       r = await fetch(`/api/special-events/${_evEditingId}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, date, week, budget, shopping_list_md, recipes_md, prep_md, packing_list_md, notes }),
+        body: JSON.stringify({ name, date, week, budget, shopping_list_md, recipes_md, prep_md, packing_list_md, notes, xray }),
       });
       if (!r.ok) throw new Error('HTTP ' + r.status);
       updated = (await r.json()).event;
@@ -3901,7 +3990,7 @@ $('ev-form-save')?.addEventListener('click', async () => {
       r = await fetch('/api/special-events', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, date, week, budget, shopping_list_md, recipes_md, prep_md, packing_list_md, notes }),
+        body: JSON.stringify({ name, date, week, budget, shopping_list_md, recipes_md, prep_md, packing_list_md, notes, xray }),
       });
       if (!r.ok) {
         const err = await r.json().catch(() => ({}));

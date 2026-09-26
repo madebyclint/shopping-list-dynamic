@@ -45,7 +45,7 @@ import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import * as z from 'zod/v4';
 // The Live Checklist's own parser — the event checklist tools use it directly so
 // their item indices always match what the client writes to cart_state.
-import { parseShoppingList, clNorm, findItemIndex } from './lib/shopping-list-parser.mjs';
+import { parseShoppingList, clNorm, findItemIndex, xrayOnList, xrayFindItemIndex } from './lib/shopping-list-parser.mjs';
 
 // ── Load .env.local as fallback when env vars are missing (local dev) ─────────
 if (!process.env.DATABASE_URL && !process.env.POSTGRES_URL) {
@@ -199,6 +199,9 @@ async function initDb() {
   // Safe migrations for existing installs
   await pool.query(`
     ALTER TABLE special_events ADD COLUMN IF NOT EXISTS packing_list_md TEXT;
+    -- Event-only Ingredient X-Ray: { meals: [{ name, day?, emoji?, buy_these, pantry }] },
+    -- same shape as the weekly meals-ingredients document.
+    ALTER TABLE special_events ADD COLUMN IF NOT EXISTS xray JSONB;
     ALTER TABLE pantry_recipes  ADD COLUMN IF NOT EXISTS source_url TEXT;
     -- Powers the Connections panel: without it there is no way to tell an
     -- actively-used connection from one that authenticated weeks ago.
@@ -1408,21 +1411,26 @@ app.get('/api/special-events/:id', async (req, res) => {
 });
 
 // Shared by the REST routes below and the MCP event tools.
-const EVENT_FIELDS = ['name','date','week','budget','shopping_list_md','recipes_md','prep_md','packing_list_md','notes'];
+const EVENT_FIELDS = ['name','date','week','budget','shopping_list_md','recipes_md','prep_md','packing_list_md','notes','xray'];
 
-async function createSpecialEvent({ name, date, week, budget, shopping_list_md, recipes_md, prep_md, packing_list_md, notes }) {
+// pg sends a JS array as a Postgres array, not JSON, so JSONB values are
+// stringified explicitly. null/'' clears the X-Ray.
+const eventXrayParam = v => (v == null || v === '') ? null : JSON.stringify(v);
+
+async function createSpecialEvent({ name, date, week, budget, shopping_list_md, recipes_md, prep_md, packing_list_md, notes, xray }) {
   if (!name?.trim() || !date?.trim()) {
     throw { status: 400, error: 'name and date are required' };
   }
   const slug = evSlug(name.trim(), date.trim());
   try {
     const { rows } = await pool.query(
-      `INSERT INTO special_events (name, date, slug, week, budget, shopping_list_md, recipes_md, prep_md, packing_list_md, notes)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+      `INSERT INTO special_events (name, date, slug, week, budget, shopping_list_md, recipes_md, prep_md, packing_list_md, notes, xray)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
       [name.trim(), date.trim(), slug,
        week || null,
        parseFloat(budget) || 0,
-       shopping_list_md || null, recipes_md || null, prep_md || null, packing_list_md || null, notes || null],
+       shopping_list_md || null, recipes_md || null, prep_md || null, packing_list_md || null, notes || null,
+       eventXrayParam(xray)],
     );
     return rows[0];
   } catch (err) {
@@ -1451,7 +1459,7 @@ async function logSpecialEventReceipt(ev, rawStore, rawAmount) {
 async function updateSpecialEventFields(id, updates) {
   const fields = [], vals = [];
   for (const [k, v] of Object.entries(updates)) {
-    if (EVENT_FIELDS.includes(k)) { fields.push(`${k} = $${fields.length + 1}`); vals.push(v); }
+    if (EVENT_FIELDS.includes(k)) { fields.push(`${k} = $${fields.length + 1}`); vals.push(k === 'xray' ? eventXrayParam(v) : v); }
   }
   if (!fields.length) throw { status: 400, error: 'no_valid_fields' };
   vals.push(id);
@@ -1488,6 +1496,116 @@ app.patch('/api/special-events/:id', async (req, res) => {
   } catch (err) {
     if (err?.status) return res.status(err.status).json({ error: err.error });
     console.error('PATCH /api/special-events/:id:', err.message);
+    res.status(500).json({ error: 'db_error' });
+  }
+});
+
+// ── Event Ingredient X-Ray ───────────────────────────────────────────────────
+// Shared by the REST routes below and the MCP event X-Ray tools. Unlike the
+// weekly X-Ray (whose drawer mirrors moves into the checklist client-side),
+// the event X-Ray mirrors server-side: the event checklist may not be the one
+// loaded in the page, and MCP calls have no page at all.
+
+// Per-meal found/missing/pantry breakdown, matching what the drawer shows.
+function describeEventXray(ev, state) {
+  const listMd = ev.shopping_list_md || '';
+  const extras = (state?.x || []).map(it => it.n);
+  let found = 0, missing = 0, pantry = 0;
+  const meals = (ev.xray?.meals || []).map((meal, i) => {
+    const onList = [], toVerify = [];
+    (meal.buy_these || []).forEach(item => {
+      (xrayOnList(item, listMd) || extras.includes(item) ? onList : toVerify).push(item);
+    });
+    found += onList.length; missing += toVerify.length; pantry += (meal.pantry || []).length;
+    return { index: i, name: meal.name, day: meal.day, emoji: meal.emoji, onList, toVerify, pantry: meal.pantry || [] };
+  });
+  return { summary: { found, toVerify: missing, pantry }, meals };
+}
+
+function findXrayMealIndex(ev, { mealIdx, mealName }) {
+  const meals = ev.xray?.meals || [];
+  if (Number.isInteger(mealIdx)) return meals[mealIdx] ? mealIdx : -1;
+  const target = String(mealName || '').trim().toLowerCase();
+  if (!target) return -1;
+  const exact = meals.findIndex(m => String(m.name || '').toLowerCase() === target);
+  return exact !== -1 ? exact : meals.findIndex(m => String(m.name || '').toLowerCase().includes(target));
+}
+
+// Move an item between a meal's buy_these and pantry lists and mirror it onto
+// the event checklist, same as the weekly drawer does: to pantry = check off
+// the matching list item (or ad-hoc item); back to list = uncheck it, adding it
+// as an ad-hoc item if it isn't on the list at all. Returns { event, state }.
+async function moveEventXrayItem(ev, mealIdx, item, direction) {
+  const xray = structuredClone(ev.xray || { meals: [] });
+  const meal = xray.meals[mealIdx];
+  if (direction === 'toPantry') {
+    meal.buy_these = (meal.buy_these || []).filter(i => i !== item);
+    meal.pantry = meal.pantry || [];
+    if (!meal.pantry.includes(item)) meal.pantry.push(item);
+  } else {
+    meal.pantry = (meal.pantry || []).filter(i => i !== item);
+    meal.buy_these = meal.buy_these || [];
+    if (!meal.buy_these.includes(item)) meal.buy_these.unshift(item);
+  }
+  const { rows } = await pool.query(
+    'UPDATE special_events SET xray = $1 WHERE id = $2 RETURNING *', [JSON.stringify(xray), ev.id],
+  );
+
+  const key = `event:${ev.id}`;
+  const state = (await readCartState(key)) || emptyCartState();
+  state.c = state.c || []; state.s = state.s || []; state.x = state.x || [];
+  const items = ev.shopping_list_md ? parseShoppingList(ev.shopping_list_md).items : [];
+  const idx = xrayFindItemIndex(items, item);
+  const cIdx = findExtraIndex(state, item);
+  if (idx !== -1) {
+    state.c = state.c.filter(i => i !== idx);
+    state.s = state.s.filter(i => i !== idx);
+    if (direction === 'toPantry') state.c.push(idx);
+  } else if (cIdx !== -1) {
+    state.x[cIdx].st = direction === 'toPantry' ? 'c' : '';
+  } else if (direction === 'toList') {
+    state.x.push({ n: item, p: null, st: '' });
+  }
+  await writeCartState(key, state);
+  return { event: rows[0], state };
+}
+
+// PATCH /api/special-events/:id/xray-move — body: { mealIdx, item, direction }
+app.patch('/api/special-events/:id/xray-move', async (req, res) => {
+  const { mealIdx, item, direction } = req.body || {};
+  if (!Number.isInteger(mealIdx) || !item || !['toPantry', 'toList'].includes(direction)) {
+    return res.status(400).json({ error: 'mealIdx, item, direction are required' });
+  }
+  try {
+    const { rows } = await pool.query('SELECT * FROM special_events WHERE id = $1', [parseInt(req.params.id, 10)]);
+    if (!rows[0]) return res.status(404).json({ error: 'not_found' });
+    if (!rows[0].xray?.meals?.[mealIdx]) return res.status(404).json({ error: 'meal_not_found' });
+    res.json(await moveEventXrayItem(rows[0], mealIdx, item, direction));
+  } catch (err) {
+    console.error('PATCH /api/special-events/:id/xray-move:', err.message);
+    res.status(500).json({ error: 'db_error' });
+  }
+});
+
+// POST /api/special-events/:id/checklist-item — body: { name }
+// The event X-Ray's "+ list" button: add a missing ingredient to the event
+// checklist as an ad-hoc item (no-op if it's already there). Returns { state }.
+app.post('/api/special-events/:id/checklist-item', async (req, res) => {
+  const name = String(req.body?.name || '').trim().slice(0, 200);
+  if (!name) return res.status(400).json({ error: 'name is required' });
+  try {
+    const { rows } = await pool.query('SELECT id FROM special_events WHERE id = $1', [parseInt(req.params.id, 10)]);
+    if (!rows[0]) return res.status(404).json({ error: 'not_found' });
+    const key = `event:${rows[0].id}`;
+    const state = (await readCartState(key)) || emptyCartState();
+    state.x = state.x || [];
+    if (findExtraIndex(state, name) === -1) {
+      state.x.push({ n: name, p: null, st: '' });
+      await writeCartState(key, state);
+    }
+    res.json({ state });
+  } catch (err) {
+    console.error('POST /api/special-events/:id/checklist-item:', err.message);
     res.status(500).json({ error: 'db_error' });
   }
 });
@@ -3366,10 +3484,19 @@ function buildMcpServer() {
     prepMd: z.string().optional().describe('Prep timeline markdown, with "- [ ]" checklist lines'),
     packingListMd: z.string().optional().describe('Packing list markdown, with "- [ ]" checklist lines'),
     notes: z.string().optional(),
+    xray: z.object({
+      meals: z.array(z.object({
+        name: z.string().min(1).describe('Dish name, e.g. "Chicken Inasal"'),
+        day: z.string().optional().describe('When it\'s served, e.g. "Saturday dinner" or "Day 2" — optional for single-day events'),
+        emoji: z.string().optional(),
+        buy_these: z.array(z.string()).describe('Ingredients that must be on the event shopping list'),
+        pantry: z.array(z.string()).optional().describe('Ingredients assumed on hand — not checked against the list'),
+      })),
+    }).nullable().optional().describe('The event\'s Ingredient X-Ray: per-dish ingredients, checked against its shopping list. Full replacement; null clears it.'),
   };
   const eventFieldMap = {
     name: 'name', date: 'date', week: 'week', budget: 'budget', shoppingListMd: 'shopping_list_md',
-    recipesMd: 'recipes_md', prepMd: 'prep_md', packingListMd: 'packing_list_md', notes: 'notes',
+    recipesMd: 'recipes_md', prepMd: 'prep_md', packingListMd: 'packing_list_md', notes: 'notes', xray: 'xray',
   };
   const toEventColumns = obj => Object.fromEntries(
     Object.entries(obj || {}).filter(([k, v]) => eventFieldMap[k] && v !== undefined).map(([k, v]) => [eventFieldMap[k], v]),
@@ -3402,7 +3529,7 @@ function buildMcpServer() {
         budget: Number(r.budget), totalSpent: Number(r.total_spent), byStore: r.by_store || {},
         has: {
           shoppingList: !!r.shopping_list_md, recipes: !!r.recipes_md, prep: !!r.prep_md,
-          packingList: !!r.packing_list_md, notes: !!r.notes,
+          packingList: !!r.packing_list_md, notes: !!r.notes, xray: !!r.xray?.meals?.length,
         },
       })),
     });
@@ -3430,7 +3557,7 @@ function buildMcpServer() {
   });
 
   server.registerTool('update_event', {
-    description: 'Update a special event\'s fields (name, date, budget, shopping list / recipes / prep / packing markdown, notes) and/or log a store receipt toward its spend. Text fields are full replacements — call get_event first and edit from the current text. Note: rewriting shoppingListMd can shift which items are checked off in its Live Checklist; for checking off, adding, or pricing individual items use the event checklist tools instead.',
+    description: 'Update a special event\'s fields (name, date, budget, shopping list / recipes / prep / packing markdown, notes, Ingredient X-Ray) and/or log a store receipt toward its spend. Text fields are full replacements — call get_event first and edit from the current text. Note: rewriting shoppingListMd can shift which items are checked off in its Live Checklist; for checking off, adding, or pricing individual items use the event checklist tools instead.',
     inputSchema: {
       ...eventRefSchema,
       updates: z.object(eventFieldsSchema).optional().describe('Fields to change'),
@@ -3464,6 +3591,45 @@ function buildMcpServer() {
     const { rowCount } = await pool.query('DELETE FROM special_events WHERE id = $1', [event.id]);
     await pool.query('DELETE FROM cart_state WHERE week_key = $1 OR week_key LIKE $2', [`event:${event.id}`, `event:${event.id}:%`]);
     return toolJson({ deleted: rowCount > 0, id: event.id, name: event.name });
+  });
+
+  // ── Event Ingredient X-Ray ───────────────────────────────────────────────────
+  server.registerTool('get_event_xray', {
+    description: 'Read-only. Checks a special event\'s Ingredient X-Ray against its shopping list: for each dish, which ingredients are on the list, which are missing (need verifying or adding), and which are assumed pantry items. Set or replace the X-Ray itself with update_event (updates.xray).',
+    inputSchema: eventRefSchema,
+  }, async (ref) => {
+    const { event, error } = await findSpecialEvent(ref);
+    if (error) return toolError(error);
+    if (!event.xray?.meals?.length) {
+      return toolJson({ eventId: event.id, eventName: event.name, hasXray: false, message: `${event.name} has no Ingredient X-Ray yet. Create one with update_event (updates.xray).` });
+    }
+    const state = await readCartState(`event:${event.id}`);
+    return toolJson({ eventId: event.id, eventName: event.name, hasXray: true, ...describeEventXray(event, state) });
+  });
+
+  server.registerTool('move_event_xray_item', {
+    description: 'Move an ingredient in a special event\'s Ingredient X-Ray between a dish\'s buy list and its pantry list — same as the app\'s "↓ pantry" / "↑ to list" buttons. Moving to pantry also checks the item off the event checklist; moving back to the list unchecks it (adding it as an ad-hoc item if it isn\'t on the list). Call get_event_xray first for exact dish and ingredient names.',
+    inputSchema: {
+      ...eventRefSchema,
+      meal: z.string().min(1).describe('Dish name as shown by get_event_xray (a unique partial match works)'),
+      item: z.string().min(1).describe('Ingredient text exactly as shown by get_event_xray'),
+      direction: z.enum(['toPantry', 'toList']),
+    },
+  }, async ({ meal, item, direction, ...ref }) => {
+    const { event, error } = await findSpecialEvent(ref);
+    if (error) return toolError(error);
+    const mealIdx = findXrayMealIndex(event, { mealName: meal });
+    if (mealIdx === -1) return toolError(`No dish matching "${meal}" in ${event.name}'s X-Ray. Call get_event_xray for names.`);
+    const m = event.xray.meals[mealIdx];
+    const from = direction === 'toPantry' ? (m.buy_these || []) : (m.pantry || []);
+    if (!from.includes(item)) {
+      return toolJson({
+        moved: false, reason: 'not_found',
+        message: `"${item}" isn't on ${m.name}'s ${direction === 'toPantry' ? 'buy' : 'pantry'} list. Call get_event_xray for exact ingredient text.`,
+      });
+    }
+    const { event: updated } = await moveEventXrayItem(event, mealIdx, item, direction);
+    return toolJson({ moved: true, meal: m.name, item, direction, meals: updated.xray.meals[mealIdx] });
   });
 
   // ── Event shopping checklist (the event's Live Checklist) ────────────────────

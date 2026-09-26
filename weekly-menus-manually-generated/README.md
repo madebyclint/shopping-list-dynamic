@@ -28,14 +28,15 @@ Claude registers itself automatically (dynamic client registration) — there's 
 secret to configure.
 
 **4. Enable it in a chat.** Open the tools menu and turn on Brooklyn Kitchen. You should see
-22 tools:
+24 tools:
 
 | Area | Tools |
 |------|-------|
 | This week | `get_this_week`, `add_shopping_item`, `update_shopping_item`, `edit_shopping_list_item`, `set_item_store` |
 | Planning | `get_meal_history`, `get_planning_notes`, `add_planning_note`, `import_new_week` |
 | Pantry | `list_pantry_recipes`, `add_pantry_recipe`, `update_pantry_recipe`, `delete_pantry_recipe` |
-| Events | `list_events`, `get_event`, `create_event`, `update_event` (fields and store receipts), `delete_event` |
+| Events | `list_events`, `get_event`, `create_event`, `update_event` (fields, store receipts, X-Ray), `delete_event` |
+| Event X-Ray | `get_event_xray`, `move_event_xray_item` |
 | Event checklist | `get_event_checklist`, `add_event_checklist_item`, `update_event_checklist_item`, `remove_event_checklist_item` |
 
 The event checklist tools read and write the same `cart_state` row (`event:<id>`) as the

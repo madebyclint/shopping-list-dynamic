@@ -3,6 +3,24 @@
 All notable changes to this app are recorded here, one entry per version bump
 in `package.json` (shown in the footer of the app and at `/api/meta`).
 
+## 1.0.97 — 2026-09-26
+
+### Added
+- Event-only Ingredient X-Ray. Each event can carry its own per-dish
+  ingredient breakdown (`special_events.xray`, same `{ meals: [{ name, day?,
+  emoji?, buy_these, pantry }] }` shape as the weekly `meals-ingredients`
+  document), checked against that event's shopping list. An "🔬 X-Ray" button
+  appears on the event's Shopping List subtab when it has one, opening the
+  same drawer as the weekly X-Ray; "+ list", "↓ pantry" and "↑ to list" save
+  through new `/api/special-events/:id/xray-move` and `/checklist-item`
+  routes that update the event's Live Checklist server-side (the page's
+  in-memory checklist may belong to a different list). Editable as JSON in
+  the event form.
+- MCP tools `get_event_xray` (on-list / to-verify / pantry per dish) and
+  `move_event_xray_item`; `create_event` / `update_event` accept `xray`.
+- `xrayOnList` / `xrayFindItemIndex` in `lib/shopping-list-parser.mjs`
+  (ported from the weekly drawer's matching) with unit tests.
+
 ## 1.0.96 — 2026-09-26
 
 ### Added

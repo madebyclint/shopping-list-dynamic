@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseShoppingList, clNorm, clNormMeal, clParseMeals, findItemIndex } from '../lib/shopping-list-parser.mjs';
+import { parseShoppingList, clNorm, clNormMeal, clParseMeals, findItemIndex, xrayOnList, xrayFindItemIndex } from '../lib/shopping-list-parser.mjs';
 
 describe('parseShoppingList — plain-caps category format (regression: blank checklist)', () => {
   // This is the exact shape that shipped 2026-09 and broke the Live
@@ -250,5 +250,41 @@ describe('findItemIndex (MCP edit_shopping_list_item / event checklist matcher)'
     assert.equal(findItemIndex(parsed, 'cheddar cheese'), 2);
     assert.equal(parsed[2].subgroup, 'PROTEIN');
     assert.equal(findItemIndex(parsed, 'grand total'), -1);
+  });
+});
+
+describe('Ingredient X-Ray matching (xrayOnList / xrayFindItemIndex)', () => {
+  const md = `## Party — Shopping List
+
+🥩 **PROTEINS**
+- Chicken thighs (2 lbs)
+- Pork belly (1 lb)
+
+🥬 PRODUCE
+- Green onions (1 bunch)
+- Limes (6)
+`;
+  const { items } = parseShoppingList(md);
+
+  test('xrayOnList finds an ingredient when any significant word is on the list', () => {
+    assert.equal(xrayOnList('Boneless chicken thighs (3 lbs)', md), true);
+    assert.equal(xrayOnList('Fresh limes', md), true);
+  });
+
+  test('xrayOnList ignores unit/filler words and short words', () => {
+    assert.equal(xrayOnList('1 bunch cilantro', md), false); // "bunch" alone must not count
+    assert.equal(xrayOnList('Soy', md), false);              // nothing 4+ letters to match on
+    assert.equal(xrayOnList('', md), false);
+  });
+
+  test('xrayFindItemIndex needs at least half the significant words to match', () => {
+    assert.equal(xrayFindItemIndex(items, 'Chicken thighs, boneless'), 0); // 2 of 3
+    assert.equal(xrayFindItemIndex(items, 'Pork belly'), 1);
+    assert.equal(xrayFindItemIndex(items, 'Chicken stock cubes'), -1);    // 1 of 3
+    assert.equal(xrayFindItemIndex(items, 'Garlic'), -1);
+  });
+
+  test('xrayFindItemIndex skips weight units so "2 lbs" doesn\'t match everything', () => {
+    assert.equal(xrayFindItemIndex(items, 'Limes 2 lbs'), 3);
   });
 });

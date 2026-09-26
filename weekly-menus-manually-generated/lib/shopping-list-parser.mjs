@@ -51,6 +51,42 @@ export function clParseMeals(rawMeal) {
   }).filter(Boolean);
 }
 
+// ── Ingredient X-Ray matching ────────────────────────────────────────────────
+// Ported from xrayCheck()/xrayFindClItem() in index.html (the weekly X-Ray),
+// shared here so the event X-Ray's server-side checks agree with the drawer.
+const xrayNorm = s => String(s || '').toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+const XRAY_SKIP = new Set(['with','from','each','some','the','and','for','cup','cups','tbsp','tsp','pkg','can','pack','slice','sliced','bunch','bag','jar']);
+const XRAY_SKIP_MATCH = new Set([...XRAY_SKIP, 'lbs', 'oz']);
+
+// Significant words of an X-Ray item: 4+ letters, not a unit/filler word.
+function xrayTokens(item, skip = XRAY_SKIP) {
+  return xrayNorm(item).split(' ').filter(t => t.length >= 4 && !skip.has(t));
+}
+
+// Loose "is this ingredient anywhere on the list" check: any significant word
+// appearing in the list text counts. Deliberately generous — the drawer labels
+// misses "Verify / missing", not "missing".
+export function xrayOnList(item, listText) {
+  const tokens = xrayTokens(item);
+  const haystack = xrayNorm(listText);
+  return tokens.length > 0 && tokens.some(t => haystack.includes(t));
+}
+
+// Index of the parsed checklist item sharing the most significant words with
+// an X-Ray item (at least half of them), or -1. Stricter than xrayOnList
+// because it decides which checklist row gets checked/unchecked.
+export function xrayFindItemIndex(items, name) {
+  const tokens = xrayTokens(name, XRAY_SKIP_MATCH);
+  if (!tokens.length || !items.length) return -1;
+  let bestIdx = -1, bestScore = 0;
+  items.forEach((item, i) => {
+    const hay = xrayNorm(item.name);
+    const score = tokens.filter(t => hay.includes(t)).length;
+    if (score > bestScore) { bestScore = score; bestIdx = i; }
+  });
+  return bestScore >= Math.ceil(tokens.length / 2) ? bestIdx : -1;
+}
+
 // Find the index of the parsed item best matching a free-text name: an exact
 // normalized match wins, otherwise the longest substring overlap either way.
 // Used by server.mjs's MCP tools (edit_shopping_list_item, event checklist

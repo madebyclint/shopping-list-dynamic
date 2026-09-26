@@ -1162,12 +1162,14 @@ button {
   transition: filter 0.25s, opacity 0.25s;
 }
 #list-md-content.xray-dimmed,
-#next-list-content.xray-dimmed {
+#next-list-content.xray-dimmed,
+#ev-subtab-shopping.xray-dimmed {
   filter: blur(1.5px);
   opacity: 0.38;
   pointer-events: none;
 }
-#next-list-content {
+#next-list-content,
+#ev-subtab-shopping {
   transition: filter 0.25s, opacity 0.25s;
 }
 
