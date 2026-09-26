@@ -14,10 +14,8 @@ export function clNorm(text) {
   // The /i flag matters: without it this strips every UPPERCASE letter (not
   // just punctuation) as if it weren't alphanumeric, silently mangling any
   // name that isn't already lowercase (e.g. "Ground Beef" -> "round eef").
-  // server.mjs keeps its own mirror of this function (clNormServer) with the
-  // same /i flag, and comments that the two must stay in sync for
-  // edit_shopping_list_item's item-index matching to work — that comment is
-  // the tell that this needs to match, not drift.
+  // server.mjs's MCP tools import this directly (via findItemIndex) so their
+  // item-index matching can't drift from the client's.
   return text
     .replace(/\*?\(.*?\)\*?/g, '')
     .replace(/\s*—.*$/, '')
@@ -51,6 +49,25 @@ export function clParseMeals(rawMeal) {
     const nameForLink = part.replace(/\s*\([^)]*\)\s*$/, '').trim();
     return { display: part, nameForLink };
   }).filter(Boolean);
+}
+
+// Find the index of the parsed item best matching a free-text name: an exact
+// normalized match wins, otherwise the longest substring overlap either way.
+// Used by server.mjs's MCP tools (edit_shopping_list_item, event checklist
+// tools) to map a name onto the same indices the Live Checklist stores in
+// cart_state.c/s/qtys/prices. Returns -1 if nothing matches.
+export function findItemIndex(items, name) {
+  const target = clNorm(String(name || ''));
+  if (!target) return -1;
+  let bestIdx = -1, bestScore = 0;
+  items.forEach((it, i) => {
+    const hay = clNorm(String(it.displayName || ''));
+    let score = 0;
+    if (hay === target) score = 1000;
+    else if (hay && (hay.includes(target) || target.includes(hay))) score = Math.min(hay.length, target.length);
+    if (score > bestScore) { bestScore = score; bestIdx = i; }
+  });
+  return bestIdx;
 }
 
 // Look up a fallback price for an item that had no inline $amount, checking

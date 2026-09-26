@@ -3,6 +3,34 @@
 All notable changes to this app are recorded here, one entry per version bump
 in `package.json` (shown in the footer of the app and at `/api/meta`).
 
+## 1.0.96 — 2026-09-26
+
+### Added
+- MCP connector tools for the Events tab: `list_events`, `get_event`,
+  `create_event`, `update_event` (field edits and per-store receipts), and
+  `delete_event`. The REST `/api/special-events` routes now share the same
+  create/update/receipt helpers, so the two can't drift.
+- MCP tools for an event's shopping checklist: `get_event_checklist`,
+  `add_event_checklist_item`, `update_event_checklist_item` (check, skip,
+  unmark, qty, price, note on planned or ad-hoc items), and
+  `remove_event_checklist_item` (ad-hoc items only). They read and write the
+  event's `cart_state` row (`event:<id>`) and parse the list with
+  `lib/shopping-list-parser.mjs`, the same module the Live Checklist uses, so
+  item indices always match. Changes show up in any open checklist in real time.
+- `smoke-mcp` now expects the new tools and makes a read-only `list_events` call.
+
+### Fixed
+- `edit_shopping_list_item` and `set_item_store` no longer use a separate,
+  hand-maintained copy of the checklist parser in `server.mjs`
+  (`clNormServer`/`parseShoppingListMdItems`, now deleted). That copy had
+  drifted from the shared parser. It treated a leading `## ` title as a
+  trailing summary section and didn't recognize plain all-caps category
+  headers, so its item indices could differ from the client's
+  `cart_state.c/s/qtys/prices` and check off the wrong item. The weekly and
+  event MCP tools now use `parseShoppingList`, `clNorm` and a new shared
+  `findItemIndex` matcher from `lib/shopping-list-parser.mjs`, which has unit
+  tests.
+
 ## 1.0.95 — 2026-09-19
 
 ### Added

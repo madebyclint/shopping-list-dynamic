@@ -197,6 +197,9 @@ await rpc({ jsonrpc: '2.0', method: 'notifications/initialized' },
 const EXPECTED_TOOLS = [
   'get_this_week', 'add_shopping_item', 'update_shopping_item', 'get_meal_history',
   'get_planning_notes', 'add_planning_note', 'import_new_week',
+  'list_events', 'get_event', 'create_event', 'update_event', 'delete_event',
+  'get_event_checklist', 'add_event_checklist_item', 'update_event_checklist_item',
+  'remove_event_checklist_item',
 ];
 const list = await rpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' },
   { token: tokens.access_token, sessionId });
@@ -219,6 +222,19 @@ if (callRpc?.result?.isError || !callRpc?.result?.content?.[0]?.text) {
 let weekLabel = '(unparsed)';
 try { weekLabel = JSON.parse(callRpc.result.content[0].text).weekLabel || weekLabel; } catch {}
 pass('tools/call get_this_week', weekLabel);
+
+// Second read-only call: the events tools share none of get_this_week's code path.
+const evCall = await rpc({
+  jsonrpc: '2.0', id: 4, method: 'tools/call',
+  params: { name: 'list_events', arguments: {} },
+}, { token: tokens.access_token, sessionId });
+const evRpc = parseRpc(evCall.text);
+if (evRpc?.result?.isError || !evRpc?.result?.content?.[0]?.text) {
+  fail('tools/call list_events', evCall.text.slice(0, 600));
+}
+let evCount = '?';
+try { evCount = JSON.parse(evRpc.result.content[0].text).events.length; } catch {}
+pass('tools/call list_events', `${evCount} events`);
 
 // ── 7. Did OAuth state survive the last redeploy? ───────────────────────────
 // The original bug was in-memory OAuth state: a redeploy wiped the registered

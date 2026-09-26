@@ -28,8 +28,19 @@ Claude registers itself automatically (dynamic client registration) — there's 
 secret to configure.
 
 **4. Enable it in a chat.** Open the tools menu and turn on Brooklyn Kitchen. You should see
-7 tools: `get_this_week`, `add_shopping_item`, `update_shopping_item`, `get_meal_history`,
-`get_planning_notes`, `add_planning_note`, `import_new_week`.
+22 tools:
+
+| Area | Tools |
+|------|-------|
+| This week | `get_this_week`, `add_shopping_item`, `update_shopping_item`, `edit_shopping_list_item`, `set_item_store` |
+| Planning | `get_meal_history`, `get_planning_notes`, `add_planning_note`, `import_new_week` |
+| Pantry | `list_pantry_recipes`, `add_pantry_recipe`, `update_pantry_recipe`, `delete_pantry_recipe` |
+| Events | `list_events`, `get_event`, `create_event`, `update_event` (fields and store receipts), `delete_event` |
+| Event checklist | `get_event_checklist`, `add_event_checklist_item`, `update_event_checklist_item`, `remove_event_checklist_item` |
+
+The event checklist tools read and write the same `cart_state` row (`event:<id>`) as the
+event's Live Checklist, and parse the list with `lib/shopping-list-parser.mjs`, so item
+indices always match what the app shows. Changes appear in any open checklist in real time.
 
 The connection survives redeploys — the OAuth client and its refresh token are stored in
 Postgres, not in process memory.
@@ -67,9 +78,10 @@ It walks the whole chain and exits non-zero on the first failure:
 2. `GET /.well-known/oauth-protected-resource/mcp` — discovery metadata resolves
 3. `POST /register` → `POST /authorize` → `POST /token` — the full PKCE handshake
 4. `POST /mcp` `initialize` — **asserts 200 and a session id** (the step that silently 400'd)
-5. `tools/list` — all 7 tools present
+5. `tools/list` — every expected tool present
 6. `tools/call get_this_week` — real data comes back
-7. `GET /authorize` with a pre-existing `client_id` — proves OAuth state survived the redeploy
+7. `tools/call list_events` — the events tools answer too
+8. `GET /authorize` with a pre-existing `client_id` — proves OAuth state survived the redeploy
 
 **Point it at the deployed URL, not localhost.** Both outages were environmental — correct
 code on a bad runtime, and state lost on restart — and neither is visible to a local test.

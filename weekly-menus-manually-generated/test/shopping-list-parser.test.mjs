@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseShoppingList, clNorm, clNormMeal, clParseMeals } from '../lib/shopping-list-parser.mjs';
+import { parseShoppingList, clNorm, clNormMeal, clParseMeals, findItemIndex } from '../lib/shopping-list-parser.mjs';
 
 describe('parseShoppingList — plain-caps category format (regression: blank checklist)', () => {
   // This is the exact shape that shipped 2026-09 and broke the Live
@@ -202,5 +202,53 @@ describe('clNorm / clNormMeal / clParseMeals', () => {
 
   test('clParseMeals returns an empty array for an empty string', () => {
     assert.deepEqual(clParseMeals(''), []);
+  });
+});
+
+describe('findItemIndex (MCP edit_shopping_list_item / event checklist matcher)', () => {
+  const items = [
+    { displayName: 'Ground Beef' },
+    { displayName: 'Beef short ribs' },
+    { displayName: 'Milk' },
+    { displayName: '' },
+  ];
+
+  test('exact normalized match wins over substring matches', () => {
+    assert.equal(findItemIndex(items, 'ground beef'), 0);
+    assert.equal(findItemIndex(items, 'MILK!'), 2);
+  });
+
+  test('falls back to the longest substring overlap', () => {
+    assert.equal(findItemIndex(items, 'short ribs'), 1);
+    assert.equal(findItemIndex(items, 'whole milk (1 gal)'), 2);
+  });
+
+  test('returns -1 for no match or an empty name, and never matches an empty displayName', () => {
+    assert.equal(findItemIndex(items, 'avocado'), -1);
+    assert.equal(findItemIndex(items, ''), -1);
+    assert.equal(findItemIndex(items, '()'), -1);
+  });
+
+  test('indices line up with the Live Checklist when the list has a leading H2 title', () => {
+    // Regression: server.mjs used to keep its own parser mirror that treated
+    // ANY "## " line as a trailing summary, so a leading title made it find
+    // zero items (or, with items before a later title, shifted indices) and
+    // edit_shopping_list_item could check off the wrong cart_state index.
+    const md = `## Shopping List — Week of Sep 22, 2026
+
+🥬 PRODUCE
+- Scallions — Hot Pot — 1 bunch — $1.29 — $1.29
+- Shiitake mushrooms — Hot Pot — 1 pack — $3.49 — $3.49
+
+🥩 PROTEIN
+- Cheddar cheese, sliced — Beef Sliders — 8 oz — $3.49 — $3.49
+
+## Totals
+- Grand total — $8.27`;
+    const { items: parsed } = parseShoppingList(md);
+    assert.deepEqual(parsed.map(i => i.displayName), ['Scallions', 'Shiitake mushrooms', 'Cheddar cheese, sliced']);
+    assert.equal(findItemIndex(parsed, 'cheddar cheese'), 2);
+    assert.equal(parsed[2].subgroup, 'PROTEIN');
+    assert.equal(findItemIndex(parsed, 'grand total'), -1);
   });
 });

@@ -43,6 +43,9 @@ import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middlew
 import { InvalidGrantError, InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import * as z from 'zod/v4';
+// The Live Checklist's own parser — the event checklist tools use it directly so
+// their item indices always match what the client writes to cart_state.
+import { parseShoppingList, clNorm, findItemIndex } from './lib/shopping-list-parser.mjs';
 
 // ── Load .env.local as fallback when env vars are missing (local dev) ─────────
 if (!process.env.DATABASE_URL && !process.env.POSTGRES_URL) {
@@ -414,76 +417,9 @@ async function findLikelyDuplicate(weekKey, name, listMd) {
 }
 
 // ── Planned-item lookup for the edit_shopping_list_item / set_item_store MCP tools ──
-// clNormServer/parseShoppingListMdItems mirror clNorm()/clParseMd() in index.html
-// closely enough to reproduce the same item order and store/subgroup extraction —
-// edit_shopping_list_item relies on that order lining up with the indices the
-// client itself uses in cart_state.c/s/prices/qtys.
-function clNormServer(text) {
-  return String(text || '')
-    .replace(/\*?\(.*?\)\*?/g, '')
-    .replace(/\s*—.*$/, '')
-    .replace(/[^a-z0-9\s]/gi, ' ')
-    .toLowerCase().trim().replace(/\s+/g, ' ');
-}
-
-function parseShoppingListMdItems(md) {
-  const items = [];
-  const tripMatch = md.match(/## Shopping List by Trip([\s\S]*)/);
-  if (!tripMatch) {
-    let subgroup = '';
-    let inSummarySection = false;
-    md.split('\n').forEach(line => {
-      const t = line.trim();
-      if (!t || t === '---') return;
-      if (t.startsWith('## ')) { inSummarySection = true; return; }
-      if (inSummarySection) return;
-      if (t.startsWith('>')) return;
-      const catMatch = t.match(/^(?:\S+\s+)?\*\*([^*]+)\*\*\s*$/);
-      if (catMatch) { subgroup = catMatch[1].trim(); return; }
-      if (!t.startsWith('- ') && !t.startsWith('* ')) return;
-      const raw = t.replace(/^[-*]\s+/, '');
-      if (!raw) return;
-      const displayName = raw.replace(/\s*—.*$/, '').replace(/\s*\*\(.*?\)\*/g, '').trim();
-      items.push({ displayName, store: 'Groceries', subgroup });
-    });
-    return items;
-  }
-  const seenNames = new Set();
-  tripMatch[1].split(/\n### /).filter(Boolean).forEach(block => {
-    const lines = block.split('\n');
-    const store = lines[0].trim();
-    let subgroup = '';
-    lines.slice(1).forEach(line => {
-      const t = line.trim();
-      const sgMatch = t.match(/^\*\*(?:—\s*)?([^*]+?)(?:\s*—)?\*\*$/);
-      if (sgMatch && !t.startsWith('- ') && !t.startsWith('* ')) { subgroup = sgMatch[1].trim(); return; }
-      if (!t.startsWith('- ') && !t.startsWith('* ')) return;
-      const name = t.replace(/^[-*]\s+/, '').trim();
-      if (name.startsWith('*(')) return;
-      const clean = name.replace(/\s*\*?\(.*?\)\*?/g, '').replace(/\s*—.*$/, '').trim();
-      const normClean = clNormServer(clean);
-      const displayName = name.replace(/\s*\(.*?\)/g, '').replace(/\s*—.*$/, '').trim();
-      if (seenNames.has(normClean)) return;
-      seenNames.add(normClean);
-      items.push({ displayName, store, subgroup });
-    });
-  });
-  return items;
-}
-
-function findShoppingListItemIndex(items, name) {
-  const target = clNormServer(name);
-  if (!target) return -1;
-  let bestIdx = -1, bestScore = 0;
-  items.forEach((it, i) => {
-    const hay = clNormServer(it.displayName);
-    let score = 0;
-    if (hay === target) score = 1000;
-    else if (hay.includes(target) || target.includes(hay)) score = Math.min(hay.length, target.length);
-    if (score > bestScore) { bestScore = score; bestIdx = i; }
-  });
-  return bestIdx;
-}
+// Parses with the same parseShoppingList() the Live Checklist runs, so
+// the indices edit_shopping_list_item writes into cart_state.c/s/prices/qtys
+// line up with the client's own item order.
 
 // Move a shopping-list item's bullet line from its current "### Store" section
 // to a different one, creating the section if it doesn't exist yet. Operates on
@@ -494,7 +430,7 @@ function moveItemToStore(md, itemName, targetStore) {
   const tripIdx = lines.findIndex(l => l.trim() === '## Shopping List by Trip');
   if (tripIdx === -1) return { found: false };
 
-  const norm = clNormServer;
+  const norm = clNorm;
   const targetNorm = norm(targetStore);
   const itemNorm = norm(itemName);
 
@@ -1471,14 +1407,15 @@ app.get('/api/special-events/:id', async (req, res) => {
   }
 });
 
-// POST /api/special-events — create a new event
-app.post('/api/special-events', async (req, res) => {
+// Shared by the REST routes below and the MCP event tools.
+const EVENT_FIELDS = ['name','date','week','budget','shopping_list_md','recipes_md','prep_md','packing_list_md','notes'];
+
+async function createSpecialEvent({ name, date, week, budget, shopping_list_md, recipes_md, prep_md, packing_list_md, notes }) {
+  if (!name?.trim() || !date?.trim()) {
+    throw { status: 400, error: 'name and date are required' };
+  }
+  const slug = evSlug(name.trim(), date.trim());
   try {
-    const { name, date, week, budget, shopping_list_md, recipes_md, prep_md, packing_list_md, notes } = req.body;
-    if (!name?.trim() || !date?.trim()) {
-      return res.status(400).json({ error: 'name and date are required' });
-    }
-    const slug = evSlug(name.trim(), date.trim());
     const { rows } = await pool.query(
       `INSERT INTO special_events (name, date, slug, week, budget, shopping_list_md, recipes_md, prep_md, packing_list_md, notes)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
@@ -1487,9 +1424,49 @@ app.post('/api/special-events', async (req, res) => {
        parseFloat(budget) || 0,
        shopping_list_md || null, recipes_md || null, prep_md || null, packing_list_md || null, notes || null],
     );
-    res.status(201).json({ event: rows[0] });
+    return rows[0];
   } catch (err) {
-    if (err.code === '23505') return res.status(409).json({ error: 'slug_conflict', detail: 'An event with this name and date already exists.' });
+    if (err.code === '23505') throw { status: 409, error: 'slug_conflict', detail: 'An event with this name and date already exists.' };
+    throw err;
+  }
+}
+
+// Sets (or replaces) one store's receipt total and recomputes total_spent.
+async function logSpecialEventReceipt(ev, rawStore, rawAmount) {
+  const store  = normalizeStore(String(rawStore).slice(0, 150));
+  const amount = parseFloat(rawAmount);
+  if (!store || isNaN(amount) || amount < 0) throw { status: 400, error: 'invalid_params' };
+  const by_store = normByStore(ev.by_store || {});
+  by_store[store] = parseFloat(amount.toFixed(2));
+  const total_spent = parseFloat(
+    Object.values(by_store).reduce((s, v) => s + v, 0).toFixed(2),
+  );
+  const { rows } = await pool.query(
+    `UPDATE special_events SET by_store=$1, total_spent=$2 WHERE id=$3 RETURNING *`,
+    [JSON.stringify(by_store), total_spent, ev.id],
+  );
+  return rows[0];
+}
+
+async function updateSpecialEventFields(id, updates) {
+  const fields = [], vals = [];
+  for (const [k, v] of Object.entries(updates)) {
+    if (EVENT_FIELDS.includes(k)) { fields.push(`${k} = $${fields.length + 1}`); vals.push(v); }
+  }
+  if (!fields.length) throw { status: 400, error: 'no_valid_fields' };
+  vals.push(id);
+  const { rows } = await pool.query(
+    `UPDATE special_events SET ${fields.join(', ')} WHERE id = $${vals.length} RETURNING *`, vals,
+  );
+  return rows[0];
+}
+
+// POST /api/special-events — create a new event
+app.post('/api/special-events', async (req, res) => {
+  try {
+    res.status(201).json({ event: await createSpecialEvent(req.body) });
+  } catch (err) {
+    if (err?.status) return res.status(err.status).json({ error: err.error, detail: err.detail });
     console.error('POST /api/special-events:', err.message);
     res.status(500).json({ error: 'db_error' });
   }
@@ -1497,46 +1474,19 @@ app.post('/api/special-events', async (req, res) => {
 
 // PATCH /api/special-events/:id — update fields OR log a receipt
 // Receipt mode: { store, receipt_amount }
-// Update mode: any of { name, date, week, budget, shopping_list_md, recipes_md, prep_md, notes }
+// Update mode: any of EVENT_FIELDS
 app.patch('/api/special-events/:id', async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
     const { rows: existing } = await pool.query('SELECT * FROM special_events WHERE id = $1', [id]);
     if (!existing[0]) return res.status(404).json({ error: 'not_found' });
-    const ev = existing[0];
 
     if (req.body.store != null && req.body.receipt_amount != null) {
-      // ── Receipt mode ─────────────────────────────────────────────────────────
-      const store  = normalizeStore(String(req.body.store).slice(0, 150));
-      const amount = parseFloat(req.body.receipt_amount);
-      if (!store || isNaN(amount) || amount < 0) {
-        return res.status(400).json({ error: 'invalid_params' });
-      }
-      const by_store = normByStore(ev.by_store || {});
-      by_store[store] = parseFloat(amount.toFixed(2));
-      const total_spent = parseFloat(
-        Object.values(by_store).reduce((s, v) => s + v, 0).toFixed(2),
-      );
-      const { rows } = await pool.query(
-        `UPDATE special_events SET by_store=$1, total_spent=$2 WHERE id=$3 RETURNING *`,
-        [JSON.stringify(by_store), total_spent, id],
-      );
-      return res.json({ event: rows[0] });
+      return res.json({ event: await logSpecialEventReceipt(existing[0], req.body.store, req.body.receipt_amount) });
     }
-
-    // ── Field update mode ───────────────────────────────────────────────────
-    const allowed = ['name','date','week','budget','shopping_list_md','recipes_md','prep_md','packing_list_md','notes'];
-    const fields = [], vals = [];
-    for (const [k, v] of Object.entries(req.body)) {
-      if (allowed.includes(k)) { fields.push(`${k} = $${fields.length + 1}`); vals.push(v); }
-    }
-    if (!fields.length) return res.status(400).json({ error: 'no_valid_fields' });
-    vals.push(id);
-    const { rows } = await pool.query(
-      `UPDATE special_events SET ${fields.join(', ')} WHERE id = $${vals.length} RETURNING *`, vals,
-    );
-    res.json({ event: rows[0] });
+    res.json({ event: await updateSpecialEventFields(id, req.body) });
   } catch (err) {
+    if (err?.status) return res.status(err.status).json({ error: err.error });
     console.error('PATCH /api/special-events/:id:', err.message);
     res.status(500).json({ error: 'db_error' });
   }
@@ -3185,8 +3135,8 @@ function buildMcpServer() {
     const weekKey = await getCurrentWeekKey();
     const listMd = await getWeekContentMd('shopping_lists', weekKey);
     if (!listMd) return toolError('No shopping list found for the current week.');
-    const items = parseShoppingListMdItems(listMd);
-    const idx = findShoppingListItemIndex(items, name);
+    const items = parseShoppingList(listMd).items;
+    const idx = findItemIndex(items, name);
     if (idx === -1) {
       return toolJson({
         updated: false,
@@ -3399,6 +3349,306 @@ function buildMcpServer() {
     }
     const { rowCount } = await pool.query('DELETE FROM pantry_recipes WHERE id = $1', [recipeId]);
     return toolJson({ deleted: rowCount > 0 });
+  });
+
+  // ── Special events (Events tab) ──────────────────────────────────────────────
+  const eventRefSchema = {
+    eventId: z.number().optional().describe('Event id, if known'),
+    eventName: z.string().min(1).optional().describe('Event name to match, if id is not known (case-insensitive; a unique partial match also works)'),
+  };
+  const eventFieldsSchema = {
+    name: z.string().optional(),
+    date: z.string().optional().describe('Event date, YYYY-MM-DD'),
+    week: z.string().optional().describe('Monday of the week the event\'s shopping falls in, YYYY-MM-DD — merges its spend into that week in the Audit tab'),
+    budget: z.number().nonnegative().optional().describe('Budget in dollars'),
+    shoppingListMd: z.string().optional().describe('Full shopping-list markdown (powers the event\'s Live Checklist)'),
+    recipesMd: z.string().optional().describe('Recipes markdown (also drives the Menu subtab)'),
+    prepMd: z.string().optional().describe('Prep timeline markdown, with "- [ ]" checklist lines'),
+    packingListMd: z.string().optional().describe('Packing list markdown, with "- [ ]" checklist lines'),
+    notes: z.string().optional(),
+  };
+  const eventFieldMap = {
+    name: 'name', date: 'date', week: 'week', budget: 'budget', shoppingListMd: 'shopping_list_md',
+    recipesMd: 'recipes_md', prepMd: 'prep_md', packingListMd: 'packing_list_md', notes: 'notes',
+  };
+  const toEventColumns = obj => Object.fromEntries(
+    Object.entries(obj || {}).filter(([k, v]) => eventFieldMap[k] && v !== undefined).map(([k, v]) => [eventFieldMap[k], v]),
+  );
+
+  // Resolves { eventId | eventName } to a full row, or { error } describing why not.
+  async function findSpecialEvent({ eventId, eventName }) {
+    if (eventId) {
+      const { rows } = await pool.query('SELECT * FROM special_events WHERE id = $1', [eventId]);
+      return rows[0] ? { event: rows[0] } : { error: `No event with id ${eventId}. Call list_events to see ids.` };
+    }
+    if (!eventName?.trim()) return { error: 'Provide either eventId or eventName.' };
+    const { rows } = await pool.query('SELECT * FROM special_events ORDER BY date DESC');
+    const target = eventName.trim().toLowerCase();
+    const exact = rows.filter(r => r.name.toLowerCase() === target);
+    const matches = exact.length ? exact : rows.filter(r => r.name.toLowerCase().includes(target));
+    if (matches.length === 1) return { event: matches[0] };
+    if (!matches.length) return { error: `No event matching "${eventName}". Call list_events to see names.` };
+    return { error: `"${eventName}" matches ${matches.length} events (${matches.map(m => `#${m.id} ${m.name} ${m.date}`).join(', ')}). Pass eventId instead.` };
+  }
+
+  server.registerTool('list_events', {
+    description: 'Read-only. Lists all special events from the Events tab (parties, camping trips, feasts) — id, name, date, budget, spend so far, and which sections (shopping list, recipes, prep, packing, notes) are filled in. Call get_event for the full content of one.',
+    inputSchema: {},
+  }, async () => {
+    const { rows } = await pool.query('SELECT * FROM special_events ORDER BY date DESC');
+    return toolJson({
+      events: rows.map(r => ({
+        id: r.id, name: r.name, date: r.date, week: r.week,
+        budget: Number(r.budget), totalSpent: Number(r.total_spent), byStore: r.by_store || {},
+        has: {
+          shoppingList: !!r.shopping_list_md, recipes: !!r.recipes_md, prep: !!r.prep_md,
+          packingList: !!r.packing_list_md, notes: !!r.notes,
+        },
+      })),
+    });
+  });
+
+  server.registerTool('get_event', {
+    description: 'Read-only. Returns one special event in full: shopping list, recipes, prep and packing markdown, notes, budget, and receipts by store.',
+    inputSchema: eventRefSchema,
+  }, async (ref) => {
+    const { event, error } = await findSpecialEvent(ref);
+    if (error) return toolError(error);
+    return toolJson({ event });
+  });
+
+  server.registerTool('create_event', {
+    description: 'Create a new special event in the Events tab (e.g. "plan a birthday BBQ for Oct 12"). Call list_events first to avoid duplicates. Name + date must be unique.',
+    inputSchema: { ...eventFieldsSchema, name: z.string().min(1), date: z.string().min(1).describe('Event date, YYYY-MM-DD') },
+  }, async (fields) => {
+    try {
+      return toolJson({ created: true, event: await createSpecialEvent(toEventColumns(fields)) });
+    } catch (err) {
+      if (err?.status) return toolError(`${err.error}${err.detail ? ': ' + err.detail : ''}`);
+      return toolError(err.message || 'create failed');
+    }
+  });
+
+  server.registerTool('update_event', {
+    description: 'Update a special event\'s fields (name, date, budget, shopping list / recipes / prep / packing markdown, notes) and/or log a store receipt toward its spend. Text fields are full replacements — call get_event first and edit from the current text. Note: rewriting shoppingListMd can shift which items are checked off in its Live Checklist; for checking off, adding, or pricing individual items use the event checklist tools instead.',
+    inputSchema: {
+      ...eventRefSchema,
+      updates: z.object(eventFieldsSchema).optional().describe('Fields to change'),
+      receipt: z.object({
+        store: z.string().min(1),
+        amount: z.number().nonnegative().describe('Receipt total in dollars — replaces any earlier amount logged for this store'),
+      }).optional().describe('Log what was spent at one store'),
+    },
+  }, async ({ updates, receipt, ...ref }) => {
+    const { event, error } = await findSpecialEvent(ref);
+    if (error) return toolError(error);
+    const cols = toEventColumns(updates);
+    if (!Object.keys(cols).length && !receipt) return toolError('Nothing to update. Provide "updates" and/or "receipt".');
+    try {
+      let updated = event;
+      if (Object.keys(cols).length) updated = await updateSpecialEventFields(event.id, cols);
+      if (receipt) updated = await logSpecialEventReceipt(updated, receipt.store, receipt.amount);
+      return toolJson({ updated: true, event: updated });
+    } catch (err) {
+      if (err?.status) return toolError(err.error);
+      return toolError(err.message || 'update failed');
+    }
+  });
+
+  server.registerTool('delete_event', {
+    description: 'Permanently delete a special event and its checklist state. Identify it by id or name — call list_events first and confirm with the user.',
+    inputSchema: eventRefSchema,
+  }, async (ref) => {
+    const { event, error } = await findSpecialEvent(ref);
+    if (error) return toolError(error);
+    const { rowCount } = await pool.query('DELETE FROM special_events WHERE id = $1', [event.id]);
+    await pool.query('DELETE FROM cart_state WHERE week_key = $1 OR week_key LIKE $2', [`event:${event.id}`, `event:${event.id}:%`]);
+    return toolJson({ deleted: rowCount > 0, id: event.id, name: event.name });
+  });
+
+  // ── Event shopping checklist (the event's Live Checklist) ────────────────────
+  // State lives in cart_state under `event:<id>` in the same shape as the weekly
+  // checklist: c/s = checked/skipped planned-item indices, qtys/prices/notes keyed
+  // by index, x = ad-hoc items the user added on top of the planned list.
+  const eventCartKey = ev => `event:${ev.id}`;
+  const statusOf = (state, i) => state.c?.includes(i) ? 'checked' : state.s?.includes(i) ? 'skipped' : 'unmarked';
+  const extraStatus = st => st === 'c' ? 'checked' : st === 's' ? 'skipped' : 'unmarked';
+
+
+  // Loads event + parsed planned items + checklist state, or { error }.
+  async function loadEventChecklist(ref) {
+    const { event, error } = await findSpecialEvent(ref);
+    if (error) return { error };
+    const items = event.shopping_list_md ? parseShoppingList(event.shopping_list_md).items : [];
+    const state = (await readCartState(eventCartKey(event))) || emptyCartState();
+    for (const k of ['c', 's', 'x']) state[k] = state[k] || [];
+    for (const k of ['qtys', 'prices', 'notes']) state[k] = state[k] || {};
+    return { event, items, state };
+  }
+
+  // Ad-hoc items match by exact name first (they're what the user typed), then
+  // planned items by the same fuzzy match the weekly tools use.
+  function locateChecklistItem(items, state, name) {
+    const x = findExtraIndex(state, name);
+    if (x !== -1) return { kind: 'adhoc', index: x };
+    const p = findItemIndex(items, name);
+    if (p !== -1) return { kind: 'planned', index: p };
+    return null;
+  }
+
+  function describeChecklist(event, items, state) {
+    const planned = items.map((it, i) => ({
+      index: i, name: it.displayName, store: it.store, subgroup: it.subgroup || undefined,
+      qty: state.qtys[String(i)] ?? (it.qtyStr || undefined),
+      price: state.prices[String(i)] ?? it.price ?? undefined,
+      note: state.notes[String(i)] || undefined,
+      status: statusOf(state, i),
+    }));
+    const adHoc = state.x.map(it => ({
+      name: it.n, qty: it.qty ?? 1, price: it.p ?? null, note: it.note || undefined, status: extraStatus(it.st),
+    }));
+    const all = [...planned.map(p => p.status), ...adHoc.map(a => a.status)];
+    return {
+      eventId: event.id, eventName: event.name,
+      summary: {
+        total: all.length,
+        checked: all.filter(s => s === 'checked').length,
+        skipped: all.filter(s => s === 'skipped').length,
+        remaining: all.filter(s => s === 'unmarked').length,
+      },
+      plannedItems: planned,
+      adHocItems: adHoc,
+    };
+  }
+
+  server.registerTool('get_event_checklist', {
+    description: 'Read-only. Returns a special event\'s shopping checklist: every planned item from its shopping list (with store, qty, price, note, and checked/skipped status) plus any ad-hoc items added on top. Call this before editing items so you have exact names.',
+    inputSchema: eventRefSchema,
+  }, async (ref) => {
+    const { event, items, state, error } = await loadEventChecklist(ref);
+    if (error) return toolError(error);
+    return toolJson(describeChecklist(event, items, state));
+  });
+
+  server.registerTool('add_event_checklist_item', {
+    description: 'Add an ad-hoc item to a special event\'s shopping checklist (e.g. "add ice and paper plates to the BBQ list"). Reports a likely duplicate instead of adding one if the item is already planned or added; pass force:true only if the user confirms.',
+    inputSchema: {
+      ...eventRefSchema,
+      name: z.string().min(1).describe('Item name, e.g. "Bag of ice"'),
+      qty: z.number().positive().optional().describe('Quantity, defaults to 1'),
+      price: z.number().nonnegative().optional().describe('Estimated total price in dollars, if known'),
+      note: z.string().optional(),
+      force: z.boolean().optional().describe('Add even if it looks like a duplicate'),
+    },
+  }, async ({ name, qty, price, note, force, ...ref }) => {
+    const { event, items, state, error } = await loadEventChecklist(ref);
+    if (error) return toolError(error);
+    if (!force) {
+      if (findExtraIndex(state, name) !== -1) {
+        return toolJson({ added: false, duplicate: true, where: 'adhoc', message: `"${name}" was already added to this event's checklist.` });
+      }
+      const target = clNorm(name);
+      const planned = items.find(it => clNorm(it.displayName) === target);
+      if (planned) {
+        return toolJson({ added: false, duplicate: true, where: 'planned', message: `"${planned.displayName}" is already on this event's planned shopping list.` });
+      }
+    }
+    const item = { n: name.trim(), p: price ?? null, st: '' };
+    const q = qty || 1;
+    if (q !== 1) {
+      item.qty = q;
+      if (item.p != null) item.unitP = parseFloat((item.p / q).toFixed(4));
+    }
+    if (note?.trim()) item.note = note.trim();
+    state.x.push(item);
+    await writeCartState(eventCartKey(event), state);
+    return toolJson({ added: true, eventName: event.name, name: item.n, qty: q, price: item.p });
+  });
+
+  server.registerTool('update_event_checklist_item', {
+    description: 'Check off, skip, or unmark an item on a special event\'s shopping checklist, or change its qty, price, or note. Works for both planned items and ad-hoc ones (matched by name — call get_event_checklist first for exact names).',
+    inputSchema: {
+      ...eventRefSchema,
+      name: z.string().min(1).describe('Item name (or close match) as shown by get_event_checklist'),
+      action: z.enum(['check', 'skip', 'unmark']).optional().describe('Mark the item checked, skipped, or clear its status'),
+      qty: z.number().positive().optional(),
+      price: z.number().nonnegative().optional().describe('Line total in dollars (not per-unit)'),
+      note: z.string().optional().describe('Note shown on the item; pass an empty string to clear it'),
+    },
+  }, async ({ name, action, qty, price, note, ...ref }) => {
+    const { event, items, state, error } = await loadEventChecklist(ref);
+    if (error) return toolError(error);
+    const loc = locateChecklistItem(items, state, name);
+    if (!loc) {
+      return toolJson({
+        updated: false, reason: 'not_found',
+        message: `Couldn't find "${name}" on ${event.name}'s checklist. Call get_event_checklist for exact names, or add_event_checklist_item to add it.`,
+      });
+    }
+    if (action == null && qty == null && price == null && note == null) {
+      return toolError('Nothing to update. Provide action, qty, price, and/or note.');
+    }
+
+    if (loc.kind === 'adhoc') {
+      const it = state.x[loc.index];
+      if (action) it.st = action === 'check' ? 'c' : action === 'skip' ? 's' : '';
+      if (qty != null) {
+        // Mirrors clUpdateCustomQty(): keep the unit price and scale the total.
+        const oldQty = it.qty || 1;
+        if (it.unitP == null && it.p != null && oldQty > 0) it.unitP = parseFloat((it.p / oldQty).toFixed(4));
+        it.qty = qty;
+        if (it.unitP != null && price == null) it.p = parseFloat((it.unitP * qty).toFixed(2));
+      }
+      if (price != null) {
+        it.p = price;
+        it.unitP = parseFloat((price / (it.qty || 1)).toFixed(4));
+      }
+      if (note != null) { if (note.trim()) it.note = note.trim(); else delete it.note; }
+      await writeCartState(eventCartKey(event), state);
+      return toolJson({ updated: true, kind: 'adhoc', name: it.n, qty: it.qty ?? 1, price: it.p, note: it.note, status: extraStatus(it.st) });
+    }
+
+    const i = loc.index;
+    const key = String(i);
+    if (action) {
+      state.c = state.c.filter(n => n !== i);
+      state.s = state.s.filter(n => n !== i);
+      if (action === 'check') state.c.push(i);
+      else if (action === 'skip') state.s.push(i);
+    }
+    if (qty != null) state.qtys[key] = qty;
+    if (price != null) state.prices[key] = price;
+    if (note != null) { if (note.trim()) state.notes[key] = note.trim(); else delete state.notes[key]; }
+    await writeCartState(eventCartKey(event), state);
+    return toolJson({
+      updated: true, kind: 'planned', name: items[i].displayName, store: items[i].store,
+      qty: state.qtys[key], price: state.prices[key], note: state.notes[key], status: statusOf(state, i),
+    });
+  });
+
+  server.registerTool('remove_event_checklist_item', {
+    description: 'Remove an ad-hoc item from a special event\'s shopping checklist. Planned items (from the event\'s shopping list) can\'t be removed this way — skip them with update_event_checklist_item, or edit the list itself with update_event.',
+    inputSchema: {
+      ...eventRefSchema,
+      name: z.string().min(1).describe('Exact name of the ad-hoc item'),
+    },
+  }, async ({ name, ...ref }) => {
+    const { event, items, state, error } = await loadEventChecklist(ref);
+    if (error) return toolError(error);
+    const idx = findExtraIndex(state, name);
+    if (idx === -1) {
+      const planned = findItemIndex(items, name) !== -1;
+      return toolJson({
+        removed: false,
+        reason: planned ? 'planned_item' : 'not_found',
+        message: planned
+          ? `"${name}" is a planned item on ${event.name}'s shopping list. Skip it with update_event_checklist_item, or edit shoppingListMd with update_event.`
+          : `Couldn't find an ad-hoc item named "${name}" on ${event.name}'s checklist.`,
+      });
+    }
+    const [removed] = state.x.splice(idx, 1);
+    await writeCartState(eventCartKey(event), state);
+    return toolJson({ removed: true, eventName: event.name, name: removed.n });
   });
 
   return server;
