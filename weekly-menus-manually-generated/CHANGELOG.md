@@ -3,6 +3,14 @@
 All notable changes to this app are recorded here, one entry per version bump
 in `package.json` (shown in the footer of the app and at `/api/meta`).
 
+## 1.0.98 — 2026-10-04
+
+### Added
+- MCP tool `update_this_week`: edit the current week in place (label, shopping
+  date, meals lineup, menu markdown, shopping-list markdown, X-Ray document)
+  with partial updates, instead of having to re-import the whole week via
+  `import_new_week`. Leaves meal history, planning notes and cart state alone.
+
 ## 1.0.97 — 2026-09-26
 
 ### Added

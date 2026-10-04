@@ -196,7 +196,7 @@ await rpc({ jsonrpc: '2.0', method: 'notifications/initialized' },
 // ── 5. tools/list ───────────────────────────────────────────────────────────
 const EXPECTED_TOOLS = [
   'get_this_week', 'add_shopping_item', 'update_shopping_item', 'get_meal_history',
-  'get_planning_notes', 'add_planning_note', 'import_new_week',
+  'get_planning_notes', 'add_planning_note', 'import_new_week', 'update_this_week',
   'list_events', 'get_event', 'create_event', 'update_event', 'delete_event',
   'get_event_checklist', 'add_event_checklist_item', 'update_event_checklist_item',
   'remove_event_checklist_item', 'get_event_xray', 'move_event_xray_item',

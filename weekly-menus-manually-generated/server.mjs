@@ -3312,6 +3312,66 @@ function buildMcpServer() {
     return toolJson({ updated: true, name: result.displayName, store: result.store });
   });
 
+  server.registerTool('update_this_week', {
+    description: "Edit the CURRENT week in place without rolling to a new week (swap a meal, rewrite the menu, fix the shopping list, change the label or shopping date). Pass only the fields you want to change; everything else is left alone. Does not touch meal history, planning notes, or the cart's checked/skipped state. Call get_this_week first and send back complete replacement text for any markdown field you change. Caution: checked/skipped/qty/price marks on planned items are stored by position, so if shoppingListMd reorders or adds/removes items, re-verify them with get_this_week afterward. For single-item tweaks prefer edit_shopping_list_item or set_item_store; to start a new week use import_new_week.",
+    inputSchema: {
+      weekLabel: z.string().min(1).optional().describe('e.g. "Mon Oct 5 - Fri Oct 9, 2026"'),
+      shoppingDate: z.string().optional().describe('Shopping trip date, YYYY-MM-DD'),
+      meals: z.array(z.any()).min(1).optional().describe('Full replacement meal lineup: { name, day, emoji, time, tag, tagType } objects'),
+      menuMd: z.string().min(10).optional().describe('Full replacement menu markdown (Quick Glance + Deeper View)'),
+      shoppingListMd: z.string().min(10).optional().describe('Full replacement categorized shopping-list markdown'),
+      mealsIngredients: z.any().optional().describe('{ week, meals: [{ name, day, emoji, buy_these, pantry }] } — full replacement of the X-Ray document'),
+    },
+  }, async ({ weekLabel, shoppingDate, meals, menuMd, shoppingListMd, mealsIngredients }) => {
+    if (shoppingDate != null && !/^\d{4}-\d{2}-\d{2}$/.test(shoppingDate)) {
+      return toolError('shoppingDate must be YYYY-MM-DD');
+    }
+    if (mealsIngredients != null && typeof mealsIngredients !== 'object') {
+      return toolError('mealsIngredients must be an object');
+    }
+    const changedFields = Object.entries({ weekLabel, shoppingDate, meals, menuMd, shoppingListMd, mealsIngredients })
+      .filter(([, v]) => v != null).map(([k]) => k);
+    if (!changedFields.length) return toolError('Nothing to update — pass at least one field.');
+
+    const weekKey = await getCurrentWeekKey();
+    const { rows: manifestRows } = await pool.query('SELECT data FROM manifest WHERE id = 1');
+    const manifest = manifestRows[0]?.data;
+    if (!manifest?.currentWeek) return toolError('No current week is set — use import_new_week first.');
+
+    if (menuMd != null || weekLabel != null) {
+      const { rowCount } = await pool.query(
+        `UPDATE weekly_menus
+            SET content_md = COALESCE($1, content_md), label = COALESCE($2, label), updated_at = NOW()
+          WHERE week_date = $3`,
+        [menuMd != null ? menuMd.trim() : null, weekLabel != null ? weekLabel.trim() : null, weekKey],
+      );
+      if (!rowCount) return toolError(`No menu row found for ${weekKey}.`);
+    }
+    if (shoppingListMd != null) {
+      const { rowCount } = await pool.query(
+        'UPDATE shopping_lists SET content_md = $1, updated_at = NOW() WHERE week_date = $2',
+        [shoppingListMd.trim(), weekKey],
+      );
+      if (!rowCount) return toolError(`No shopping list row found for ${weekKey}.`);
+    }
+    if (weekLabel != null || shoppingDate != null || meals != null) {
+      const next = { ...manifest };
+      if (weekLabel != null) next.weekLabel = weekLabel.trim();
+      if (shoppingDate != null) next.shoppingDate = shoppingDate;
+      if (meals != null) next.meals = meals;
+      await pool.query('UPDATE manifest SET data = $1, updated_at = NOW() WHERE id = 1', [JSON.stringify(next)]);
+    }
+    if (mealsIngredients != null) {
+      await pool.query(
+        `INSERT INTO documents (key, content, updated_at)
+         VALUES ('meals-ingredients', $1, NOW())
+         ON CONFLICT (key) DO UPDATE SET content = EXCLUDED.content, updated_at = NOW()`,
+        [JSON.stringify(mealsIngredients)],
+      );
+    }
+    return toolJson({ updated: true, weekDate: weekKey, changedFields });
+  });
+
   server.registerTool('get_meal_history', {
     description: "Read-only. Returns recent weeks' meals (avoid repeating these) plus the house rules and health goals from INSTRUCTIONS.md. Call this before generating a new week so the plan respects house rules and doesn't repeat recent meals.",
     inputSchema: {},
