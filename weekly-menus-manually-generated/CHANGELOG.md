@@ -3,7 +3,7 @@
 All notable changes to this app are recorded here, one entry per version bump
 in `package.json` (shown in the footer of the app and at `/api/meta`).
 
-## 1.0.98 — 2026-10-04
+## 1.0.99 — 2026-10-04
 
 ### Added
 - MCP tool `update_this_week`: edit the current week in place (label, shopping
