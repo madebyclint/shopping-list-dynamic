@@ -3,6 +3,16 @@
 All notable changes to this app are recorded here, one entry per version bump
 in `package.json` (shown in the footer of the app and at `/api/meta`).
 
+## 1.0.101 — 2026-11-07
+
+### Fixed
+- Event Live Checklist showed stale prices, quantities and notes (and could
+  show wrong checked items) after an event's shopping list was rewritten. The
+  checklist's saved state is keyed by item position, which shifts when the list
+  changes. Editing an event's `shopping_list_md` (app form or `update_event`)
+  now carries checked/skipped state and qty/price/note overrides over to each
+  item's new position by name, and drops state for items no longer on the list.
+
 ## 1.0.99 — 2026-10-04
 
 ### Added

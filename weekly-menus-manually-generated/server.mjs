@@ -1456,7 +1456,36 @@ async function logSpecialEventReceipt(ev, rawStore, rawAmount) {
   return rows[0];
 }
 
+// The event checklist's c/s/qtys/prices/notes are keyed by planned-item INDEX.
+// When the shopping list is rewritten those indices shift, so carry each item's
+// state over to its new index by name (items no longer on the list are dropped;
+// ad-hoc extras in `x` are untouched). Returns null if nothing needs to change.
+function remapEventCartState(state, oldMd, newMd) {
+  const oldItems = oldMd ? parseShoppingList(oldMd).items : [];
+  const newItems = newMd ? parseShoppingList(newMd).items : [];
+  const nameOf = it => normItemName(it.displayName);
+  const newIdx = new Map();
+  newItems.forEach((it, i) => { if (!newIdx.has(nameOf(it))) newIdx.set(nameOf(it), i); });
+  const map = old => (oldItems[old] ? (newIdx.get(nameOf(oldItems[old])) ?? -1) : -1);
+  const out = { ...state, c: [], s: [], qtys: {}, prices: {}, notes: {} };
+  for (const k of ['c', 's']) {
+    out[k] = [...new Set((state[k] || []).map(map).filter(i => i !== -1))];
+  }
+  for (const k of ['qtys', 'prices', 'notes']) {
+    for (const [oi, v] of Object.entries(state[k] || {})) {
+      const n = map(Number(oi));
+      if (n !== -1) out[k][String(n)] = v;
+    }
+  }
+  return JSON.stringify(out) === JSON.stringify(state) ? null : out;
+}
+
 async function updateSpecialEventFields(id, updates) {
+  let remapFrom = null;
+  if ('shopping_list_md' in updates) {
+    const { rows } = await pool.query('SELECT shopping_list_md FROM special_events WHERE id = $1', [id]);
+    remapFrom = rows[0] ? (rows[0].shopping_list_md || '') : null;
+  }
   const fields = [], vals = [];
   for (const [k, v] of Object.entries(updates)) {
     if (EVENT_FIELDS.includes(k)) { fields.push(`${k} = $${fields.length + 1}`); vals.push(k === 'xray' ? eventXrayParam(v) : v); }
@@ -1466,6 +1495,12 @@ async function updateSpecialEventFields(id, updates) {
   const { rows } = await pool.query(
     `UPDATE special_events SET ${fields.join(', ')} WHERE id = $${vals.length} RETURNING *`, vals,
   );
+  if (remapFrom !== null && rows[0] && remapFrom !== (rows[0].shopping_list_md || '')) {
+    const key = `event:${id}`;
+    const state = await readCartState(key);
+    const remapped = state && remapEventCartState(state, remapFrom, rows[0].shopping_list_md || '');
+    if (remapped) await writeCartState(key, remapped);
+  }
   return rows[0];
 }
 
