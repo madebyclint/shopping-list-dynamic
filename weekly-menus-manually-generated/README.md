@@ -283,9 +283,23 @@ also needs `npx playwright install chromium`. Lives in `test/`:
   Checklist in a real browser (Playwright). `test-helpers/app.mjs` starts a
   throwaway Postgres for them, so they never touch real data. They skip
   themselves locally if Postgres or Chromium isn't installed.
+- **`weeks.server.test.mjs`** — importing, moving, swapping and editing a week,
+  and the spend totals.
+- **`connector.server.test.mjs`** — connector sign-in, and the weekly, event and
+  pantry tools.
+- **`checklist.browser.test.mjs`** — the Live Checklist: marks survive a reload
+  and sync between two phones.
+- **`public-files.server.test.mjs`** — what a production build serves.
 - **`app-version.test.mjs`** / **`app-update.browser.test.mjs`** — build
   stamps, What's new, and a real update: open build A, deploy build B, tap
   Update now, and check B is running with saved data intact.
+
+Tests marked `todo` reproduce bugs that aren't fixed yet. They show as ✖ with a
+reason but don't fail the run. When you fix one, delete its `todo` so it guards
+the fix from then on.
+
+`npm run deploy` runs all of this first and pushes nothing if a test fails or
+can't run (it needs Postgres and Chromium). A plain `git push` skips that check.
 
 `lib/shopping-list-parser.mjs` is loaded into the browser too (as an ES
 module, hung off `window.ShoppingListParser` — see the `<script

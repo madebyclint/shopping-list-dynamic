@@ -2604,8 +2604,22 @@ function clLoadLocal(weekKey) {
     return (p && p.v === 1) ? p : null;
   } catch { return null; }
 }
+// Of the server's and this device's copy, use the one with more marks: the local
+// one is ahead when a save failed. null if there is neither.
+function clPickState(dbState, localState) {
+  let best = null;
+  if (dbState    && dbState.v    === 1) best = dbState;
+  if (localState && localState.v === 1) {
+    const dbCount    = best ? best.c.length + best.s.length : -1;
+    const localCount = localState.c.length + localState.s.length;
+    if (localCount > dbCount) best = localState;
+  }
+  return best;
+}
+// Resolves to whether the save reached the server.
 async function clSaveToDBNow() {
-  if (!_clWeekKey) return;
+  _clSaveTimer = null;
+  if (!_clWeekKey) return false;
   const reqId = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
   _clLastReqId = reqId;
   // Snapshot _clState at fire time (not at schedule time) to avoid stale-closure bug
@@ -2617,17 +2631,53 @@ async function clSaveToDBNow() {
       body: JSON.stringify({ week: _clWeekKey, state: snapshot, reqId }),
     });
     if (!r.ok) throw new Error('HTTP ' + r.status);
-    // DB save succeeded — live badge stays green
+    return true; // live badge stays green
   } catch (err) {
     console.warn('Cart save to DB failed (state preserved in localStorage):', err.message);
     // Show badge as degraded but not fully offline
     const badge = $('cl-live-badge');
     if (badge) badge.classList.add('offline');
+    return false;
   }
 }
 function clSaveToDB() {
   clearTimeout(_clSaveTimer);
   _clSaveTimer = setTimeout(clSaveToDBNow, 400);
+}
+// Change this week's checklist from outside it (X-Ray, Pantry). _clState can't be
+// trusted there: it may be empty, out of date, or an event's, and saving replaces
+// the whole checklist. So load the saved one, apply `change` to it, and save. One
+// at a time, so quick taps don't overwrite each other. `change` returns false if
+// there is nothing to save. Rejects, saving nothing, if the checklist can't be read.
+let _clWeekEdits = Promise.resolve();
+function clEditWeek(change) {
+  const run = _clWeekEdits.then(async () => {
+    await clLoadWeek();
+    if (change() === false) return;
+    if (!await clSaveToDBNow()) throw new Error('checklist save failed');
+    clSaveLocal();
+    clUpdateTotals();
+    clSaveAudit();
+  });
+  _clWeekEdits = run.catch(() => {});
+  return run;
+}
+async function clLoadWeek() {
+  const week = _manifest?.currentWeek;
+  if (!week) throw new Error('this week has not loaded');
+  if (_clSaveTimer) { // a tap in the checklist that hasn't been sent yet
+    clearTimeout(_clSaveTimer);
+    await clSaveToDBNow();
+  }
+  // Not clLoadFromDB(): it returns null both for "no checklist yet" and "failed".
+  const saved = await fetchJSON('/api/cart?week=' + encodeURIComponent(week));
+  _clState = { v: 1, c: [], s: [], x: [], prices: {}, qtys: {}, notes: {}, ...clPickState(saved, clLoadLocal(week)) };
+  _clWeekKey = week;
+  try { _persistedPrices = await clFetchPrices(); } catch { /* keep the last known prices */ }
+  _listText = _weeklyListText;
+  clParseMd(_listText);
+  clApplyQtyOverrides();
+  clApplyPriceOverrides();
 }
 let _sseReconnecting = false;
 function clConnectSSE(weekKey) {
@@ -2909,14 +2959,7 @@ async function openChecklist({ weekKey, listText } = {}) {
   // Try DB first for cross-device state, fall back to localStorage
   const dbState    = await clLoadFromDB(_clWeekKey);
   const localState = clLoadLocal(_clWeekKey);
-  // Pick whichever source has more checked items (most recently active)
-  let bestState = null;
-  if (dbState    && dbState.v    === 1) bestState = dbState;
-  if (localState && localState.v === 1) {
-    const dbCount    = (bestState ? (bestState.c.length + bestState.s.length) : -1);
-    const localCount = localState.c.length + localState.s.length;
-    if (localCount > dbCount) bestState = localState;
-  }
+  const bestState = clPickState(dbState, localState);
   if (bestState) {
     _clState = bestState;
     if (!_clState.qtys)   _clState.qtys   = {};
@@ -3265,21 +3308,38 @@ async function evXrayAction(btn, action, item) {
   }
 }
 
-function xrayPushToChecklist(btn, name) {
-  // Ensure checklist state is initialised for this week
-  if (!_clWeekKey) _clWeekKey = _manifest?.currentWeek ?? 'current';
-  if (!_clState)   _clState = { v: 1, c: [], s: [], x: [], prices: {}, qtys: {} };
-  if (!_clState.x) _clState.x = [];
-  // Avoid duplicates
-  if (_clState.x.some(it => it.n === name)) {
-    btn.textContent = '✓ added';
+async function xrayPushToChecklist(btn, name) {
+  btn.disabled = true;
+  try {
+    await clEditWeek(() => {
+      if (_clState.x.some(it => it.n === name)) return false; // already there
+      _clState.x.push({ n: name, p: null, st: '' });
+    });
+  } catch (err) {
+    console.error('add to checklist failed:', err);
+    btn.disabled = false;
+    alert(`Could not add ${name} to the checklist. Check your connection and try again.`);
     return;
   }
-  _clState.x.push({ n: name, p: null, st: '' });
-  clSync();
-  renderXray(_xrayData, _listText);
   btn.textContent = '✓ added';
-  btn.disabled = true;
+  xrayRefreshWeek();
+}
+
+// Redraw the weekly X-Ray, unless it was never opened or an event's is showing.
+function xrayRefreshWeek() {
+  if (_xrayData && !_xrayEvent) renderXray(_xrayData, _listText);
+}
+
+// Mirror an X-Ray move onto this week's checklist (see clEditWeek for `change`).
+async function xrayMirrorMove(change) {
+  try {
+    await clEditWeek(change);
+    clRenderIfPresent();
+  } catch (err) {
+    console.error('X-Ray checklist update failed:', err);
+    alert('Could not update the checklist. Check your connection and try again.');
+  }
+  xrayRefreshWeek();
 }
 
 // Find the _clItems index whose name best matches an X-Ray item string.
@@ -3333,25 +3393,19 @@ async function xrayMoveToPantry(mealIdx, item) {
   if (!meal.pantry.includes(item)) meal.pantry.push(item);
   xraySaveMove(mealIdx, item, 'toPantry');
   // Mirror to checklist: mark the matching item as checked
-  if (!_clWeekKey) _clWeekKey = _manifest?.currentWeek ?? 'current';
-  await clEnsureParsed();
-  const idx = xrayFindClItem(item);
-  if (idx !== -1) {
-    if (!_clState.c) _clState.c = [];
-    if (!_clState.c.includes(idx)) _clState.c.push(idx);
-    _clState.s = (_clState.s || []).filter(i => i !== idx);
-    clSync();
-  } else {
+  await xrayMirrorMove(() => {
+    const idx = xrayFindClItem(item);
+    if (idx !== -1) {
+      if (!_clState.c.includes(idx)) _clState.c.push(idx);
+      _clState.s = _clState.s.filter(i => i !== idx);
+      return;
+    }
     // Not on the real list — if it was previously added as a custom item
     // (e.g. via an earlier "move to list"), mark that one done instead.
     const cIdx = xrayFindCustomIndex(item);
-    if (cIdx !== -1 && _clState.x[cIdx].st !== 'c') {
-      _clState.x[cIdx].st = 'c';
-      clSync();
-    }
-  }
-  clRenderIfPresent();
-  renderXray(_xrayData, _listText);
+    if (cIdx === -1) return false;
+    _clState.x[cIdx].st = 'c';
+  });
 }
 
 async function xrayMoveToList(mealIdx, item) {
@@ -3362,29 +3416,21 @@ async function xrayMoveToList(mealIdx, item) {
   if (!meal.buy_these.includes(item)) meal.buy_these.unshift(item);
   xraySaveMove(mealIdx, item, 'toList');
   // Mirror to checklist: uncheck the matching item
-  if (!_clWeekKey) _clWeekKey = _manifest?.currentWeek ?? 'current';
-  await clEnsureParsed();
-  const idx = xrayFindClItem(item);
-  if (idx !== -1) {
-    // Matched a real list item — it already carries its correct store/category,
-    // nothing more to do beyond un-hiding it.
-    _clState.c = (_clState.c || []).filter(i => i !== idx);
-    _clState.s = (_clState.s || []).filter(i => i !== idx);
-    clSync();
-  } else {
-    const cIdx = xrayFindCustomIndex(item);
-    if (cIdx !== -1) {
-      // Already tracked as a custom item (e.g. from an earlier pantry move) — just clear its status.
-      if (_clState.x[cIdx].st) { _clState.x[cIdx].st = ''; clSync(); }
-    } else {
-      // Genuinely not on the main shopping list — add as a custom item so it shows on the checklist
-      if (!_clState.x) _clState.x = [];
-      _clState.x.push({ n: item, p: null, st: '' });
-      clSync();
+  await xrayMirrorMove(() => {
+    const idx = xrayFindClItem(item);
+    if (idx !== -1) {
+      // Matched a real list item — it already carries its correct store/category,
+      // nothing more to do beyond un-hiding it.
+      _clState.c = _clState.c.filter(i => i !== idx);
+      _clState.s = _clState.s.filter(i => i !== idx);
+      return;
     }
-  }
-  clRenderIfPresent();
-  renderXray(_xrayData, _listText);
+    const cIdx = xrayFindCustomIndex(item);
+    // Already tracked as a custom item (e.g. from an earlier pantry move) — just clear its status.
+    if (cIdx !== -1) _clState.x[cIdx].st = '';
+    // Genuinely not on the main shopping list — add as a custom item so it shows on the checklist
+    else _clState.x.push({ n: item, p: null, st: '' });
+  });
 }
 
 function xrayCheck(item, listText) {

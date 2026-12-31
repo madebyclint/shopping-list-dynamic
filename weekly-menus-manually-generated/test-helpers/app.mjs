@@ -8,6 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
 const APP_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const MCP_TOKEN = 'throwaway-test-token';
@@ -78,8 +80,10 @@ export async function startApp({ env = {} } = {}) {
 
     const deadline = Date.now() + 15_000;
     for (;;) {
-      const ready = await fetch(`${base}/api/item-prices/details`).then(r => r.ok, () => false);
-      if (ready) break;
+      // The server listens before its tables exist, so also wait for initDb()'s last step.
+      const listening = await fetch(`${base}/health`).then(r => r.ok, () => false);
+      const { rows } = await pool.query("SELECT 1 FROM information_schema.columns WHERE table_name = 'item_prices' AND column_name = 'unit'");
+      if (listening && rows.length) break;
       if (child.exitCode !== null || Date.now() > deadline) throw new Error(`server.mjs did not start:\n${out}`);
       await new Promise(r => setTimeout(r, 100));
     }
@@ -104,3 +108,28 @@ export async function seedWeek(pool, weekDate, listMd) {
 export const stubCdn = target => target.route('https://cdn.jsdelivr.net/**', r => r.fulfill({
   contentType: 'text/javascript', body: r.request().url().includes('marked') ? 'window.marked = { parse: t => t };' : '',
 }));
+
+// Claude's side of the connector, signed in with the test token.
+export async function connectMcp(app) {
+  const client = new Client({ name: 'test', version: '1.0.0' });
+  await client.connect(new StreamableHTTPClientTransport(new URL(`${app.base}/mcp`), {
+    requestInit: { headers: { Authorization: `Bearer ${MCP_TOKEN}` } },
+  }));
+  const call = async (name, args = {}) => {
+    const r = await client.callTool({ name, arguments: args });
+    const text = r.content[0].text;
+    return r.isError ? { isError: true, text } : JSON.parse(text);
+  };
+  return { client, call, close: () => client.close() };
+}
+
+// JSON request → { status, body }.
+export const requester = app => async (method, url, body) => {
+  const r = await fetch(app.base + url, {
+    method, headers: { 'Content-Type': 'application/json' }, body: body && JSON.stringify(body),
+  });
+  const text = await r.text();
+  let parsed = text;
+  try { parsed = JSON.parse(text); } catch {}
+  return { status: r.status, body: parsed };
+};

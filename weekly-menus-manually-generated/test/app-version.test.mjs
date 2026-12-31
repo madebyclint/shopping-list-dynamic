@@ -53,3 +53,27 @@ test('the deploy script refuses uncommitted changes and other branches', t => {
   git('switch', '-c', 'other');
   assert.match(check().stderr, /"other"/);
 });
+
+test('the deploy script pushes only when the tests pass', t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'bk-deploy-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const repo = path.join(dir, 'repo'), origin = path.join(dir, 'origin.git');
+  mkdirSync(path.join(repo, 'scripts'), { recursive: true });
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  const pushed = () => execFileSync('git', ['ls-remote', origin, 'main'], { encoding: 'utf8' }) !== '';
+  const deployWith = script => {
+    writeFileSync(path.join(repo, 'package.json'), JSON.stringify({ scripts: { test: script } }));
+    git('add', '.'); git('commit', '-m', 'x');
+    return spawnSync(process.execPath, ['scripts/deploy.mjs'], { cwd: repo, encoding: 'utf8' });
+  };
+  cpSync('scripts/deploy.mjs', path.join(repo, 'scripts/deploy.mjs'));
+  writeFileSync(path.join(repo, 'scripts/wait-for-deploy.mjs'), '');
+  git('init', '-b', 'main'); git('init', '--bare', '-b', 'main', origin); git('remote', 'add', 'origin', origin);
+
+  const failed = deployWith('exit 1');
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /tests did not pass/);
+  assert.equal(pushed(), false);
+  assert.equal(deployWith('exit 0').status, 0);
+  assert.equal(pushed(), true);
+});

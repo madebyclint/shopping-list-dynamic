@@ -4,6 +4,22 @@ All notable changes to this app are recorded here, one entry per version bump
 in `package.json` (shown in the app's Settings tab and at `/api/meta`). The
 plain-language version people see in the app is `lib/changelog.mjs`.
 
+## 1.0.104 — 2026-12-31
+
+### Fixed
+- "+ list" (weekly X-Ray and Pantry) and the X-Ray's pantry/list moves saved
+  whatever `_clState` held, which could be empty, stale or an event's, over the
+  week's whole checklist. They now go through `clEditWeek()`, which loads the
+  saved checklist, applies the change and saves, one change at a time. If the
+  checklist can't be read or saved, the app says so.
+- `POST /api/recompute-dates` returned its 404 without ending the transaction,
+  so later writes on that pooled connection were never committed.
+
+### Added
+- Regression tests for the Live Checklist, week editing, connector sign-in and
+  tools, and the files production serves. Known bugs are marked `todo`.
+- `npm run deploy` runs the tests first and pushes nothing if they fail.
+
 ## 1.0.103 — 2026-12-30
 
 ### Added

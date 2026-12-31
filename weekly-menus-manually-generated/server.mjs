@@ -2451,7 +2451,12 @@ app.post('/api/recompute-dates', async (req, res) => {
         changed  = true;
       }
 
-      if (!changed) return res.status(404).json({ error: 'week_not_found_in_manifest' });
+      if (!changed) {
+        // End the transaction: the connection is reused, and saves made inside
+        // an open one are never committed.
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'week_not_found_in_manifest' });
+      }
 
       await client.query('UPDATE manifest SET data = $1, updated_at = NOW() WHERE id = 1', [JSON.stringify(manifest)]);
       await client.query('COMMIT');
