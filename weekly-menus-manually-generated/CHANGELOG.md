@@ -4,6 +4,15 @@ All notable changes to this app are recorded here, one entry per version bump
 in `package.json` (shown in the app's Settings tab and at `/api/meta`). The
 plain-language version people see in the app is `lib/changelog.mjs`.
 
+## 1.0.110 — 2026-12-31
+
+### Added
+- `npm run backup` saves the whole database as one SQL file in `../backups/`.
+  A test restores one into an empty database and compares every row. Restore
+  steps are in the README.
+- `npm run backup:schedule` runs it daily on a Mac through launchd, keeping 14
+  daily and 12 monthly copies.
+
 ## 1.0.109 — 2026-12-31
 
 ### Fixed

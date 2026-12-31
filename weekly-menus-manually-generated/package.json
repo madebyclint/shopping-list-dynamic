@@ -1,6 +1,6 @@
 {
   "name": "brooklyn-kitchen",
-  "version": "1.0.109",
+  "version": "1.0.110",
   "requiredVersion": "1.0.106",
   "engines": {
     "node": ">=20"
@@ -10,6 +10,8 @@
     "dev": "node --env-file=../.env.local server.mjs",
     "build": "node scripts/build.mjs",
     "deploy": "node scripts/deploy.mjs",
+    "backup": "node --env-file=../.env.local scripts/backup.mjs",
+    "backup:schedule": "node scripts/schedule-backup.mjs",
     "prompt": "node generate-prompt.mjs",
     "smoke:mcp": "node --env-file=../.env.local scripts/smoke-mcp.mjs",
     "smoke:mcp:ci": "node scripts/smoke-mcp.mjs",

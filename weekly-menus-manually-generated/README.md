@@ -153,6 +153,30 @@ that's the bug.
 
 ---
 
+## Backups
+
+`npm run backup` saves the whole live database to one SQL file in `../backups/`. It only reads.
+The folder is gitignored; keep it that way, because the files contain sign-in tokens.
+Run it before any change to how data is stored.
+
+`npm run backup:schedule` makes this Mac do it every day at noon, or on waking if it was asleep.
+It keeps the last 14 daily copies and one a month for a year; copies you make by hand are never
+deleted. If a run fails, a Mac notification says so, and the log is
+`~/Library/Logs/brooklyn-kitchen-backup.log`. If you move the project folder, run it again. To
+stop: `npm run backup:schedule -- --off`.
+
+To restore, use a **new, empty** database, never the live one:
+
+```bash
+psql "$NEW_DATABASE_URL" -v ON_ERROR_STOP=1 -1 -f ../backups/kitchen-<time>.sql
+```
+
+It loads everything or nothing. Check the data, then point the app's `DATABASE_URL` at the new
+database in Railway. Anything saved after the backup was made won't be in it.
+
+Railway's own scheduled backups need a Pro workspace; this one is on Hobby, so the
+copies on the Mac are the only regular backups.
+
 ## Seeing Who's Connected
 
 ```
