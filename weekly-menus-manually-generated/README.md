@@ -73,7 +73,8 @@ commit shown in Settings is what shipped. Railway deploys on every push to `main
 
 On Railway, `npm run build` writes `dist/`: the browser files stamped with version, commit and
 build time, plus a service worker that precaches them. `server.mjs` serves `dist/` in production
-only. Locally it serves the source files, and Settings says "Development build".
+only. Locally it serves the source files, and Settings says "Development build". Either way, only
+the files listed in `scripts/app-files.mjs` are public.
 
 An installed app opens from its cached build. Settings compares its build time with
 `GET /api/version` and shows **Update now** when the live build is later.
@@ -289,7 +290,8 @@ also needs `npx playwright install chromium`. Lives in `test/`:
   pantry tools.
 - **`checklist.browser.test.mjs`** — the Live Checklist: marks survive a reload
   and sync between two phones.
-- **`public-files.server.test.mjs`** — what a production build serves.
+- **`public-files.server.test.mjs`** — the server gives out the app's files and
+  nothing else, and every screen opens without a missing file.
 - **`app-version.test.mjs`** / **`app-update.browser.test.mjs`** — build
   stamps, What's new, and a real update: open build A, deploy build B, tap
   Update now, and check B is running with saved data intact.

@@ -5,8 +5,8 @@
  * own cache. Only built (production) pages register this worker.
  *
  * - App files (SHELL_FILES): from this build's cache, then network.
- * - Week data (menus, lists…): network first, with the last copy kept for
- *   offline use in a separate cache that survives app updates.
+ * - Week data (menus, lists…): network first, with the last copy kept for when
+ *   the phone is offline or the server has an error, in a separate cache that survives app updates.
  * - Everything else is left alone: /api/ (including /api/version), /version.json,
  *   and server-owned pages such as /authorize, /mcp and /masterchef.
  */
@@ -45,6 +45,7 @@ async function weekData(request, path) {
   const cache = await caches.open(DATA_CACHE);
   try {
     const res = await fetch(request);
+    if (res.status >= 500) return (await cache.match(path)) || res; // server trouble
     if (res.ok) await cache.put(path, res.clone()).catch(() => {}); // e.g. storage full
     return res;
   } catch (err) {

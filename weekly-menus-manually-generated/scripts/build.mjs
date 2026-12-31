@@ -13,13 +13,11 @@ import { execFileSync } from 'node:child_process';
 import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { APP_FILES } from './app-files.mjs';
 
 const APP = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUT = path.resolve(process.argv[2] || path.join(APP, 'dist'));
 
-// Everything the page loads from our own origin. Data (menus, lists, data.json)
-// comes from the database at runtime and is not part of a build.
-const FILES = ['index.html', 'styles.css', 'manifest.json', 'lib', 'icons'];
 const NOT_PRECACHED = /\.(map|txt|webmanifest)$/;
 
 function commitId() {
@@ -53,7 +51,7 @@ const build = {
 
 rmSync(OUT, { recursive: true, force: true });
 mkdirSync(OUT, { recursive: true });
-for (const f of FILES) cpSync(path.join(APP, f), path.join(OUT, f), { recursive: true });
+for (const f of APP_FILES) cpSync(path.join(APP, f), path.join(OUT, f), { recursive: true });
 
 writeFileSync(path.join(OUT, 'index.html'),
   stamp(read('index.html'), 'window.APP_BUILD = null;', `window.APP_BUILD = ${JSON.stringify(build)};`, 'index.html'));

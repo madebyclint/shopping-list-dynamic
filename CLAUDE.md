@@ -7,5 +7,5 @@ deploys are covered in `weekly-menus-manually-generated/README.md`.
   `weekly-menus-manually-generated/lib/changelog.mjs` (shown in Settings → What's new). Write it in
   plain language: what changed for them and where to find it. Technical notes go in `CHANGELOG.md`.
 - Pushing `main` deploys to production. Use `npm run deploy`, which refuses uncommitted changes.
-- New browser files outside `index.html`, `styles.css`, `lib/` and `icons/` must be added to `FILES`
-  in `scripts/build.mjs`, or they won't work offline.
+- New browser files outside `index.html`, `styles.css`, `lib/` and `icons/` must be added to
+  `scripts/app-files.mjs`, or the server won't serve them and they won't work offline.

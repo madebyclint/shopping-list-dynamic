@@ -4,6 +4,18 @@ All notable changes to this app are recorded here, one entry per version bump
 in `package.json` (shown in the app's Settings tab and at `/api/meta`). The
 plain-language version people see in the app is `lib/changelog.mjs`.
 
+## 1.0.105 — 2026-12-31
+
+### Security
+- The server no longer gives out its whole folder. Only the browser app's files
+  (`scripts/app-files.mjs`, shared with the build) are public, in production and
+  development. Source, `INSTRUCTIONS.md`, `node_modules` and old data files are 404.
+
+### Changed
+- Week data comes only from the database. A missing row is a 404 and a database
+  error is a 503; neither falls back to the old files on disk any more. On a 5xx
+  the service worker uses the last saved copy.
+
 ## 1.0.104 — 2026-12-31
 
 ### Fixed

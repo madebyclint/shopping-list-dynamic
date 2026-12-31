@@ -25,7 +25,7 @@ import express from 'express';
 import pg      from 'pg';
 import { fileURLToPath } from 'url';
 import path    from 'path';
-import { readFileSync, existsSync, readdirSync } from 'fs';
+import { readFileSync, existsSync, readdirSync, statSync } from 'fs';
 import { timingSafeEqual, randomUUID, randomBytes, webcrypto } from 'crypto';
 
 // The MCP SDK's streamable-HTTP transport calls the bare global `crypto`
@@ -43,6 +43,7 @@ import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middlew
 import { InvalidGrantError, InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import * as z from 'zod/v4';
+import { APP_FILES } from './scripts/app-files.mjs';
 // The Live Checklist's own parser — the event checklist tools use it directly so
 // their item indices always match what the client writes to cart_state.
 import { parseShoppingList, clNorm, normUnit, findItemIndex, xrayOnList, xrayFindItemIndex } from './lib/shopping-list-parser.mjs';
@@ -77,7 +78,8 @@ const { version } = JSON.parse(
 // source files directly. APP_DIST_DIR lets tests point at their own build.
 const DIST_DIR = process.env.APP_DIST_DIR
   || (process.env.RAILWAY_ENVIRONMENT || process.env.NODE_ENV === 'production' ? path.join(__dirname, 'dist') : null);
-if (DIST_DIR && !existsSync(path.join(DIST_DIR, 'version.json'))) {
+const HAS_BUILD = !!DIST_DIR && existsSync(path.join(DIST_DIR, 'version.json'));
+if (DIST_DIR && !HAS_BUILD) {
   console.error(`⚠️  No build in ${DIST_DIR}: run "npm run build". Serving source files instead.`);
 }
 const DEPLOY_TIME = new Date().toISOString();
@@ -279,8 +281,12 @@ app.get('/api/version', (_req, res) => {
 
 // ── DB-backed content routes ──────────────────────────────────────────────────
 // These intercept the same URLs the frontend already fetches, serving data
-// from Postgres.  If the row doesn't exist yet they fall through to the
-// static file on disk, so the app keeps working during / before migration.
+// from Postgres.  A missing row is a 404. A database error is a 503, which the
+// service worker answers with the phone's last saved copy.
+function dataUnavailable(res, err) {
+  console.error('Could not read week data:', err.message);
+  res.status(503).json({ error: 'db_error' });
+}
 
 // data.json  (manifest)
 app.get('/data.json', async (_req, res, next) => {
@@ -288,7 +294,7 @@ app.get('/data.json', async (_req, res, next) => {
     const { rows } = await pool.query('SELECT data FROM manifest WHERE id = 1');
     if (!rows[0]) return next();
     res.json(rows[0].data);
-  } catch { next(); }
+  } catch (err) { dataUnavailable(res, err); }
 });
 
 // menus/index.json  — rebuilt from weekly_menus table
@@ -305,7 +311,7 @@ app.get('/menus/index.json', async (_req, res, next) => {
         label:    r.label || `Week of ${r.week_date}`,
       })),
     });
-  } catch { next(); }
+  } catch (err) { dataUnavailable(res, err); }
 });
 
 // menus/YYYY-MM-DD-menu.md
@@ -318,7 +324,7 @@ app.get('/menus/:filename', async (req, res, next) => {
     );
     if (!rows[0]) return next();
     res.type('text/plain; charset=utf-8').send(rows[0].content_md);
-  } catch { next(); }
+  } catch (err) { dataUnavailable(res, err); }
 });
 
 // shopping-lists/YYYY-MM-DD-shopping-list.md
@@ -331,7 +337,7 @@ app.get('/shopping-lists/:filename', async (req, res, next) => {
     );
     if (!rows[0]) return next();
     res.type('text/plain; charset=utf-8').send(rows[0].content_md);
-  } catch { next(); }
+  } catch (err) { dataUnavailable(res, err); }
 });
 
 // shopping-audits/price-history.json  (must come before the :filename route)
@@ -342,7 +348,7 @@ app.get('/shopping-audits/price-history.json', async (_req, res, next) => {
     );
     if (!rows[0]) return next();
     res.type('application/json').send(rows[0].content);
-  } catch { next(); }
+  } catch (err) { dataUnavailable(res, err); }
 });
 
 // shopping-audits/YYYY-MM-DD-audit.json
@@ -355,7 +361,7 @@ app.get('/shopping-audits/:filename', async (req, res, next) => {
     );
     if (!rows[0]) return next();
     res.json(rows[0].data);
-  } catch { next(); }
+  } catch (err) { dataUnavailable(res, err); }
 });
 
 // meal-history.md
@@ -366,7 +372,7 @@ app.get('/meal-history.md', async (_req, res, next) => {
     );
     if (!rows[0]) return next();
     res.type('text/plain; charset=utf-8').send(rows[0].content);
-  } catch { next(); }
+  } catch (err) { dataUnavailable(res, err); }
 });
 
 // price-list.md
@@ -377,7 +383,7 @@ app.get('/price-list.md', async (_req, res, next) => {
     );
     if (!rows[0]) return next();
     res.type('text/plain; charset=utf-8').send(rows[0].content);
-  } catch { next(); }
+  } catch (err) { dataUnavailable(res, err); }
 });
 
 // meals-ingredients.json
@@ -388,17 +394,24 @@ app.get('/meals-ingredients.json', async (_req, res, next) => {
     );
     if (!rows[0]) return next();
     res.type('application/json').send(rows[0].content);
-  } catch { next(); }
+  } catch (err) { dataUnavailable(res, err); }
 });
 
-// Static files (index.html, price-trends.html, etc.) — fallback for anything
-// not served from the DB above.
-// The built app comes first when there is one. File names stay the same between
-// builds, so browsers must revalidate every file rather than reuse an old one.
-if (DIST_DIR) {
+// The browser app's own files, and nothing else: this folder also holds the
+// server's source, the house rules and old data files. Production serves the
+// build. Without one, serve the same files from source.
+if (HAS_BUILD) {
+  // File names stay the same between builds, so browsers must revalidate every
+  // file rather than reuse an old one.
   app.use(express.static(DIST_DIR, { setHeaders: res => res.set('Cache-Control', 'no-cache') }));
+} else {
+  for (const name of APP_FILES) {
+    const file = path.join(__dirname, name);
+    // A folder gets its own static root, so "/lib/../server.mjs" can't climb out.
+    if (statSync(file).isDirectory()) app.use(`/${name}`, express.static(file));
+    else app.get(name === 'index.html' ? ['/', '/index.html'] : `/${name}`, (_req, res) => res.sendFile(file));
+  }
 }
-app.use(express.static(__dirname));
 
 // ── GET /api/cart?week=YYYY-MM-DD ────────────────────────────────────────────
 // readCartState/writeCartState — shared by the /api/cart routes below and the

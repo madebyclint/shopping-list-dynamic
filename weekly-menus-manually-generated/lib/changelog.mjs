@@ -9,6 +9,7 @@ export const CHANGELOG = [
       'Tapping “+ list” in the X-Ray or on a Pantry recipe no longer clears items you’d already checked or added.',
       'The X-Ray’s “pantry” and “to list” buttons now always change this week’s checklist, even if you were just looking at an event’s.',
       'Fixed a problem where changes could go missing after using “Fix dates” on the This Week tab.',
+      'If the server has a problem, the app now shows the last week your phone saved instead of an error or an old menu.',
     ],
   },
   {
