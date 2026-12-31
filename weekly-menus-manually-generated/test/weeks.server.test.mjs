@@ -272,10 +272,18 @@ describe('weeks', { skip: skipReason }, () => {
   });
 
   describe('finding past meals', () => {
-    test('search finds meals from imported weeks', { todo: 'search reads old files, not the database' }, async () => {
-      await load({ ...JAN(), menuMd: '**Zebra Stew** *(Monday, January 25)*\n\nSimmer.' });
-      const r = await req('GET', '/api/search-past-meals?q=zebra');
-      assert.deepEqual(r.body.results.map(x => x.title), ['Zebra Stew']);
+    test('search finds meals from imported weeks, newest first, with their steps', async () => {
+      const stew = (day, steps) => `**Zebra Stew** *(${day})*\n\n**Cooking Overview**\n\n${steps}\n\n**Tacos** *(Tuesday)*\n\nFold.`;
+      await load({ ...JAN(), menuMd: stew('Monday, January 25', '1. Simmer.') });
+      await req('POST', '/api/import-week', { ...FEB(), menuMd: stew('Monday, February 1', '1. Simmer longer.') });
+      const search = async q => (await req('GET', `/api/search-past-meals?q=${q}`)).body.results;
+      assert.deepEqual(await search('ZEBRA'), [
+        { title: 'Zebra Stew', weekDate: '2027-02-01', cookingSteps: '1. Simmer longer.' },
+        { title: 'Zebra Stew', weekDate: '2027-01-25', cookingSteps: '1. Simmer.' },
+      ]);
+      assert.equal((await search('tacos'))[0].cookingSteps, null);
+      assert.deepEqual(await search('unicorn'), []);
+      assert.deepEqual(await search('z'), []);
     });
   });
 

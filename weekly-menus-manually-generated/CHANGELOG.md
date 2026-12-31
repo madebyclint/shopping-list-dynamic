@@ -4,6 +4,15 @@ All notable changes to this app are recorded here, one entry per version bump
 in `package.json` (shown in the app's Settings tab and at `/api/meta`). The
 plain-language version people see in the app is `lib/changelog.mjs`.
 
+## 1.0.109 — 2026-12-31
+
+### Fixed
+- `get_meal_history`, `/api/generate-prompt` and `/api/search-past-meals` read old
+  files on disk. They now read meals from `weekly_menus`, which has every week in
+  one format; the `meal-history` document's headings vary too much to parse.
+- `get_meal_history` also returns `recentWeeks`, the same meals grouped by week.
+- A menu that opened with a meal lost that meal in past-meal search.
+
 ## 1.0.108 — 2026-12-31
 
 ### Fixed

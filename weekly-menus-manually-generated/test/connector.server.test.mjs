@@ -125,10 +125,18 @@ describe('connector', { skip: skipReason }, () => {
       assert.deepEqual(c, [1], 'Grapes moved to second place, so its check should too');
     });
 
-    test('get_meal_history includes imported weeks', { todo: 'it reads an old file, not the database' }, async () => {
-      await app.pool.query("INSERT INTO documents (key, content) VALUES ('meal-history', $1)",
-        ['## Week of Mon Jan 18\n\n### Dinners\n- Zebra Stew *(MONDAY)* — slow']);
-      assert.ok((await call('get_meal_history')).recentMeals.includes('Zebra Stew'));
+    test('get_meal_history lists the latest six weeks from the saved menus', async () => {
+      const saved = (await app.pool.query('SELECT week_date, content_md FROM weekly_menus')).rows;
+      const add = (d, md) => app.pool.query('INSERT INTO weekly_menus (week_date, content_md) VALUES ($1, $2) ON CONFLICT (week_date) DO UPDATE SET content_md = EXCLUDED.content_md', [d, md]);
+      for (let i = 1; i <= 7; i++) await add(`2027-04-0${i}`, `## Deeper View\n\n**🍲 Stew ${i}** *(Monday)*\n\n**Ingredients Used**\n\n- Salt *(a pinch)*\n\n**Cooking Overview**\n\n1. Simmer.\n\n**Pie ${i}** *(Tuesday, FAST)*\nBake.`);
+      const { recentMeals, recentWeeks, houseRulesMd } = await call('get_meal_history');
+      assert.deepEqual(recentWeeks.map(w => w.weekDate), [7, 6, 5, 4, 3, 2].map(i => `2027-04-0${i}`));
+      assert.deepEqual(recentWeeks[0].meals, ['🍲 Stew 7', 'Pie 7']);
+      assert.equal(recentMeals.length, 12);
+      assert.ok(houseRulesMd);
+      // The app's Generate Prompt avoids the same meals.
+      assert.deepEqual((await req('GET', '/api/generate-prompt')).body.recentMeals, recentMeals);
+      await app.pool.query('DELETE FROM weekly_menus WHERE NOT week_date = ANY($1)', [saved.map(r => r.week_date)]);
     });
   });
 

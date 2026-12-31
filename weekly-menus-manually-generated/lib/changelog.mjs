@@ -4,6 +4,14 @@
 export const CHANGELOG = [
   {
     date: '2026-12-31',
+    title: 'Planning remembers your recent meals',
+    items: [
+      'When you plan a week with Claude or Generate Prompt, it now knows what you had in your last six saved weeks, so it can avoid repeats. It had been looking at an old list.',
+      'Past meal search in Planning → Prompt now finds meals from every saved week.',
+    ],
+  },
+  {
+    date: '2026-12-31',
     title: 'Last Week keeps up again',
     items: [
       'When you import a new week, the one you just finished now moves to the Last Week tab. It had been stuck on an old week.',

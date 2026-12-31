@@ -25,7 +25,7 @@ import express from 'express';
 import pg      from 'pg';
 import { fileURLToPath } from 'url';
 import path    from 'path';
-import { readFileSync, existsSync, readdirSync, statSync } from 'fs';
+import { readFileSync, existsSync, statSync } from 'fs';
 import { timingSafeEqual, randomUUID, randomBytes, webcrypto } from 'crypto';
 
 // The MCP SDK's streamable-HTTP transport calls the bare global `crypto`
@@ -952,31 +952,28 @@ function pgNextMonday() {
   return next.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
 }
 
-function pgGetRecentMeals(weeksBack = 6) {
-  const historyPath = path.join(__dirname, 'meal-history.md');
-  if (!existsSync(historyPath)) return [];
-  const text = readFileSync(historyPath, 'utf8');
-  const weekBlocks = text.split(/^## Week of /m).slice(1);
-  const meals = [];
-  for (const block of weekBlocks.slice(0, weeksBack)) {
-    const lines = block.split('\n');
-    let inDinners = false;
-    for (const line of lines) {
-      if (/^### Dinners/i.test(line)) { inDinners = true; continue; }
-      if (/^### /i.test(line)) { inDinners = false; continue; }
-      if (inDinners && line.startsWith('- ')) {
-        const name = line.replace(/^- /, '').split(' — ')[0].replace(/\*[^*]*\*/g, '').trim();
-        if (name && !name.startsWith('*(')) meals.push(name);
-      }
-    }
-  }
-  return meals;
+// The meals written up in a menu, in order: each starts "**Name** *(Day…)*".
+// Menus are the record of past meals because every week has one in this format;
+// the meal-history document is free-form notes.
+function mealsInMenu(menuMd) {
+  return menuMd.split(/^(?=\*\*[^*\n]+\*\*[ \t]*\*\()/m)
+    .filter(block => /^\*\*[^*\n]+\*\*[ \t]*\*\(/.test(block)) // not the text before the first meal
+    .map(block => ({ title: block.match(/^\*\*([^*\n]+)\*\*/)[1].trim(), block }))
+    .filter(m => !/^(Cooking Overview|Garnishes|Ingredients)/i.test(m.title));
+}
+
+// The latest weeks' meals, newest week first.
+async function getRecentWeeks(count = 6) {
+  const { rows } = await pool.query(
+    'SELECT week_date, content_md FROM weekly_menus ORDER BY week_date DESC LIMIT $1', [count],
+  );
+  return rows.map(r => ({ weekDate: r.week_date, meals: mealsInMenu(r.content_md).map(m => m.title) }));
 }
 
 app.get('/api/generate-prompt', async (_req, res) => {
   try {
     const weekDate = pgNextMonday();
-    const recentMeals = pgGetRecentMeals(6);
+    const recentMeals = (await getRecentWeeks()).flatMap(w => w.meals);
 
     // Get open planning notes
     const notesRes = await pool.query(
@@ -1247,38 +1244,22 @@ Rules for FILE 7: weekDate = Monday in YYYY-MM-DD; meals exactly match FILE 3; m
 });
 
 // ── Past Meal Search API ──────────────────────────────────────────────────────
-app.get('/api/search-past-meals', (_req, res) => {
-  const q = ((_req.query.q) || '').toLowerCase().trim();
-  if (!q || q.length < 2) return res.json({ results: [] });
-
-  const menusDir = path.join(__dirname, 'menus');
-  const results = [];
-
-  let files = [];
-  try { files = readdirSync(menusDir).filter(f => f.endsWith('.md') && f !== 'README.md').sort().reverse(); }
-  catch { return res.json({ results: [] }); }
-
-  for (const file of files) {
-    const text = readFileSync(path.join(menusDir, file), 'utf8');
-    // Split by the bold meal name pattern: **Meal Name** *(Day...)*
-    const mealBlocks = text.split(/^(?=\*\*[^*]+\*\*\s*\*\()/m).slice(1);
-    for (const block of mealBlocks) {
-      const titleMatch = block.match(/^\*\*([^*]+)\*\*/);
-      if (!titleMatch) continue;
-      const title = titleMatch[1].trim();
-      if (!title.toLowerCase().includes(q)) continue;
-      // Extract cooking overview steps
-      const overviewMatch = block.match(/\*\*Cooking Overview\*\*\s*\n([\s\S]*?)(?=\n---|\n\*\*[A-Z]|\n##|$)/);
-      const cookingSteps = overviewMatch ? overviewMatch[1].trim() : null;
-      // Get week date from filename
-      const weekDate = file.replace('-menu.md', '');
-      results.push({ title, weekDate, cookingSteps, file });
-      if (results.length >= 8) break;
-    }
-    if (results.length >= 8) break;
+app.get('/api/search-past-meals', async (req, res) => {
+  const q = String(req.query.q || '').toLowerCase().trim();
+  if (q.length < 2) return res.json({ results: [] });
+  try {
+    const { rows } = await pool.query('SELECT week_date, content_md FROM weekly_menus ORDER BY week_date DESC');
+    const results = rows.flatMap(row => mealsInMenu(row.content_md)
+      .filter(m => m.title.toLowerCase().includes(q))
+      .map(m => {
+        const overview = m.block.match(/\*\*Cooking Overview\*\*\s*\n([\s\S]*?)(?=\n---|\n\*\*[A-Z]|\n##|$)/);
+        return { title: m.title, weekDate: row.week_date, cookingSteps: overview ? overview[1].trim() : null };
+      }));
+    res.json({ results: results.slice(0, 8) });
+  } catch (err) {
+    console.error('GET /api/search-past-meals:', err.message);
+    res.status(500).json({ error: 'db_error' });
   }
-
-  res.json({ results });
 });
 
 // Runs fn(client) in one transaction: everything it writes is saved, or nothing is.
@@ -3622,13 +3603,13 @@ function buildMcpServer() {
   });
 
   server.registerTool('get_meal_history', {
-    description: "Read-only. Returns recent weeks' meals (avoid repeating these) plus the house rules and health goals from INSTRUCTIONS.md. Call this before generating a new week so the plan respects house rules and doesn't repeat recent meals.",
+    description: "Read-only. Returns the meals from the last 6 weeks' menus, this week included (avoid repeating these), as one list and by week, plus the house rules and health goals from INSTRUCTIONS.md. Call this before generating a new week so the plan respects house rules and doesn't repeat recent meals.",
     inputSchema: {},
   }, async () => {
-    const recentMeals = pgGetRecentMeals(6);
+    const recentWeeks = await getRecentWeeks();
     let houseRules = null;
     try { houseRules = readFileSync(path.join(__dirname, 'INSTRUCTIONS.md'), 'utf8'); } catch {}
-    return toolJson({ recentMeals, houseRulesMd: houseRules });
+    return toolJson({ recentMeals: recentWeeks.flatMap(w => w.meals), recentWeeks, houseRulesMd: houseRules });
   });
 
   server.registerTool('get_planning_notes', {
