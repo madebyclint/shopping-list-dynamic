@@ -1281,6 +1281,22 @@ app.get('/api/search-past-meals', (_req, res) => {
   res.json({ results });
 });
 
+// Runs fn(client) in one transaction: everything it writes is saved, or nothing is.
+async function inTransaction(fn) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {}); // keep the original error
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 // ── importWeekToDb — save a full AI-generated week to the database ────────────
 // Shared by POST /api/import-week (below) and the MCP `import_new_week` tool.
 // Throws { status, error, detail } on validation failure.
@@ -1311,86 +1327,95 @@ async function importWeekToDb(payload) {
   const effectiveLabel = (weekLabel && typeof weekLabel === 'string')
     ? weekLabel.trim() : `Week of ${weekDate}`;
 
-  // 1. Upsert weekly_menus
-  await pool.query(
-    `INSERT INTO weekly_menus (week_date, label, content_md, updated_at)
-     VALUES ($1, $2, $3, NOW())
-     ON CONFLICT (week_date)
-     DO UPDATE SET label = EXCLUDED.label, content_md = EXCLUDED.content_md, updated_at = NOW()`,
-    [weekDate, effectiveLabel, menuMd.trim()],
-  );
-
-  // 2. Upsert shopping_lists
-  await pool.query(
-    `INSERT INTO shopping_lists (week_date, content_md, updated_at)
-     VALUES ($1, $2, NOW())
-     ON CONFLICT (week_date)
-     DO UPDATE SET content_md = EXCLUDED.content_md, updated_at = NOW()`,
-    [weekDate, shoppingListMd.trim()],
-  );
-
-  // 3. Update manifest (preserve all existing top-level keys, overwrite currentWeek block)
-  const { rows: manifestRows } = await pool.query('SELECT data FROM manifest WHERE id = 1');
-  const existingManifest = manifestRows[0]?.data || {};
-  const updatedManifest = {
-    ...existingManifest,
-    currentWeek:  weekDate,
-    weekLabel:    effectiveLabel,
-    shoppingDate: effectiveShoppingDate,
-    files: {
-      menu:         `menus/${weekDate}-menu.md`,
-      shoppingList: `shopping-lists/${weekDate}-shopping-list.md`,
-    },
-    meals,
-  };
-  await pool.query(
-    `INSERT INTO manifest (id, data, updated_at)
-     VALUES (1, $1, NOW())
-     ON CONFLICT (id)
-     DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
-    [JSON.stringify(updatedManifest)],
-  );
-
-  // 4. Prepend mealHistoryEntry to meal-history document
-  if (mealHistoryEntry && typeof mealHistoryEntry === 'string' && mealHistoryEntry.trim()) {
-    const { rows: histRows } = await pool.query(
-      "SELECT content FROM documents WHERE key = 'meal-history'",
+  // All or nothing: a week that fails part-way must not replace the current one.
+  await inTransaction(async db => {
+    // 1. Upsert weekly_menus
+    await db.query(
+      `INSERT INTO weekly_menus (week_date, label, content_md, updated_at)
+       VALUES ($1, $2, $3, NOW())
+       ON CONFLICT (week_date)
+       DO UPDATE SET label = EXCLUDED.label, content_md = EXCLUDED.content_md, updated_at = NOW()`,
+      [weekDate, effectiveLabel, menuMd.trim()],
     );
-    const existing = histRows[0]?.content || '';
-    const updated  = mealHistoryEntry.trim() + '\n\n' + existing;
-    await pool.query(
-      `INSERT INTO documents (key, content, updated_at)
-       VALUES ('meal-history', $1, NOW())
-       ON CONFLICT (key)
-       DO UPDATE SET content = EXCLUDED.content, updated_at = NOW()`,
-      [updated],
-    );
-  }
 
-  // 5. Replace meals-ingredients document
-  if (mealsIngredients && typeof mealsIngredients === 'object') {
-    await pool.query(
-      `INSERT INTO documents (key, content, updated_at)
-       VALUES ('meals-ingredients', $1, NOW())
-       ON CONFLICT (key)
-       DO UPDATE SET content = EXCLUDED.content, updated_at = NOW()`,
-      [JSON.stringify(mealsIngredients)],
+    // 2. Upsert shopping_lists
+    await db.query(
+      `INSERT INTO shopping_lists (week_date, content_md, updated_at)
+       VALUES ($1, $2, NOW())
+       ON CONFLICT (week_date)
+       DO UPDATE SET content_md = EXCLUDED.content_md, updated_at = NOW()`,
+      [weekDate, shoppingListMd.trim()],
     );
-  }
 
-  // 6. Resolve planning notes — either the specific ones named, or (default,
-  // matching the old meal_ideas behavior) every note still open.
-  if (Array.isArray(resolvedNoteIds) && resolvedNoteIds.length) {
-    await pool.query(
-      'UPDATE planning_notes SET resolved_at = NOW(), resolved_week_date = $1 WHERE id = ANY($2::int[]) AND resolved_at IS NULL',
-      [weekDate, resolvedNoteIds],
+    // 3. Update manifest: the current week becomes Last Week, and the new one replaces
+    // it. All other top-level keys are kept. Importing the same week again, or an
+    // earlier one to correct a wrong date, leaves Last Week as it was.
+    const { rows: manifestRows } = await db.query('SELECT data FROM manifest WHERE id = 1 FOR UPDATE');
+    const old = manifestRows[0]?.data || {};
+    const lastWeek = old.currentWeek && weekDate > old.currentWeek
+      ? { currentWeek: old.currentWeek, weekLabel: old.weekLabel, shoppingDate: old.shoppingDate, files: old.files, meals: old.meals }
+      : old.lastWeek;
+    const updatedManifest = {
+      ...old,
+      lastWeek,
+      currentWeek:  weekDate,
+      weekLabel:    effectiveLabel,
+      shoppingDate: effectiveShoppingDate,
+      files: {
+        menu:         `menus/${weekDate}-menu.md`,
+        shoppingList: `shopping-lists/${weekDate}-shopping-list.md`,
+      },
+      meals,
+    };
+    await db.query(
+      `INSERT INTO manifest (id, data, updated_at)
+       VALUES (1, $1, NOW())
+       ON CONFLICT (id)
+       DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
+      [JSON.stringify(updatedManifest)],
     );
-  } else {
-    await pool.query(
-      'UPDATE planning_notes SET resolved_at = NOW(), resolved_week_date = $1 WHERE resolved_at IS NULL',
-      [weekDate],
-    );
-  }
+
+    // 4. Prepend mealHistoryEntry to meal-history document
+    if (mealHistoryEntry && typeof mealHistoryEntry === 'string' && mealHistoryEntry.trim()) {
+      const { rows: histRows } = await db.query(
+        "SELECT content FROM documents WHERE key = 'meal-history'",
+      );
+      const existing = histRows[0]?.content || '';
+      const updated  = mealHistoryEntry.trim() + '\n\n' + existing;
+      await db.query(
+        `INSERT INTO documents (key, content, updated_at)
+         VALUES ('meal-history', $1, NOW())
+         ON CONFLICT (key)
+         DO UPDATE SET content = EXCLUDED.content, updated_at = NOW()`,
+        [updated],
+      );
+    }
+
+    // 5. Replace meals-ingredients document
+    if (mealsIngredients && typeof mealsIngredients === 'object') {
+      await db.query(
+        `INSERT INTO documents (key, content, updated_at)
+         VALUES ('meals-ingredients', $1, NOW())
+         ON CONFLICT (key)
+         DO UPDATE SET content = EXCLUDED.content, updated_at = NOW()`,
+        [JSON.stringify(mealsIngredients)],
+      );
+    }
+
+    // 6. Resolve planning notes — either the specific ones named, or (default,
+    // matching the old meal_ideas behavior) every note still open.
+    if (Array.isArray(resolvedNoteIds) && resolvedNoteIds.length) {
+      await db.query(
+        'UPDATE planning_notes SET resolved_at = NOW(), resolved_week_date = $1 WHERE id = ANY($2::int[]) AND resolved_at IS NULL',
+        [weekDate, resolvedNoteIds],
+      );
+    } else {
+      await db.query(
+        'UPDATE planning_notes SET resolved_at = NOW(), resolved_week_date = $1 WHERE resolved_at IS NULL',
+        [weekDate],
+      );
+    }
+  });
 
   return { ok: true, weekDate, weekLabel: effectiveLabel };
 }

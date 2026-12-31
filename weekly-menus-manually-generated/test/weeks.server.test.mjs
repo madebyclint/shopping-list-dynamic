@@ -22,6 +22,7 @@ function week(weekDate, weekLabel, dates, extra = {}) {
     ...extra,
   };
 }
+const FEB = () => week('2027-02-01', 'Mon Feb 1 - Fri Feb 5, 2027', ['February 1', 'February 2', 'February 3']);
 const JAN = () => week('2027-01-25', 'Mon Jan 25 - Fri Jan 29, 2027', ['January 25', 'January 26', 'January 27']);
 
 describe('weeks', { skip: skipReason }, () => {
@@ -71,17 +72,57 @@ describe('weeks', { skip: skipReason }, () => {
       assert.deepEqual(await open(), []);
     });
 
-    test('a failed import leaves the current week alone', { todo: 'the import is not one transaction' }, async () => {
+    test('a failed import changes nothing, and trying again works', async () => {
       const w = await load();
-      const r = await req('POST', '/api/import-week', { ...JAN(), weekDate: '2027-02-01', resolvedNoteIds: ['bad'] });
-      assert.equal(r.status, 500);
+      await app.pool.query("INSERT INTO planning_notes (content) VALUES ('soup')");
+      const all = async () => JSON.stringify(await Promise.all(['manifest', 'weekly_menus', 'shopping_lists', 'documents', 'planning_notes']
+        .map(async t => (await app.pool.query(`SELECT * FROM ${t} ORDER BY 1`)).rows)));
+      const before = await all();
+      const next = { ...FEB(), mealHistoryEntry: '## February' };
+      // Fails at the very last step, after everything else is written.
+      assert.equal((await req('POST', '/api/import-week', { ...next, resolvedNoteIds: ['bad'] })).status, 500);
+      assert.equal(await all(), before);
       assert.equal((await manifest()).currentWeek, w.weekDate);
+
+      assert.equal((await req('POST', '/api/import-week', next)).status, 200);
+      assert.equal((await manifest()).currentWeek, '2027-02-01');
+      const history = (await req('GET', '/meal-history.md')).body;
+      assert.equal(history.split('## February').length, 2, 'the history entry is there once');
     });
 
-    test('the previous week becomes Last Week', { todo: 'imports never update Last Week' }, async () => {
+    test('the previous week becomes Last Week, with its menu', async () => {
       const w = await load();
-      await req('POST', '/api/import-week', week('2027-02-01', 'Mon Feb 1 - Fri Feb 5, 2027', ['February 1', 'February 2', 'February 3']));
-      assert.equal((await manifest()).lastWeek?.weekLabel, w.weekLabel);
+      await req('POST', '/api/import-week', FEB());
+      const { lastWeek } = await manifest();
+      assert.deepEqual([lastWeek.currentWeek, lastWeek.weekLabel, lastWeek.shoppingDate, lastWeek.meals], [w.weekDate, w.weekLabel, w.shoppingDate, w.meals]);
+      assert.equal((await req('GET', `/${lastWeek.files.menu}`)).body, w.menuMd);
+      assert.equal(lastWeek.lastWeek, undefined, 'older weeks do not pile up inside');
+      await req('POST', '/api/import-week', week('2027-02-08', 'Feb 8', ['February 8', 'February 9', 'February 10']));
+      assert.equal((await manifest()).lastWeek.currentWeek, '2027-02-01');
+    });
+
+    test('importing the same week again, or correcting its date, keeps Last Week', async () => {
+      const w = await load();
+      await req('POST', '/api/import-week', { ...FEB(), weekDate: '2027-02-08' }); // wrong date
+      await req('POST', '/api/import-week', { ...FEB(), weekDate: '2027-02-08' });
+      assert.equal((await manifest()).lastWeek.currentWeek, w.weekDate);
+      await req('POST', '/api/import-week', FEB());
+      const m = await manifest();
+      assert.deepEqual([m.currentWeek, m.lastWeek.currentWeek], ['2027-02-01', w.weekDate]);
+    });
+
+    test('the first import ever has no Last Week', async () => {
+      await load();
+      assert.equal((await manifest()).lastWeek, undefined);
+    });
+
+    test('Last Week can be moved without touching the current week', async () => {
+      await load();
+      await req('POST', '/api/import-week', FEB());
+      assert.equal((await req('POST', '/api/move-menu-week', { fromDate: '2027-01-25', toDate: '2027-01-18' })).status, 200);
+      const m = await manifest();
+      assert.deepEqual([m.currentWeek, m.lastWeek.currentWeek, m.lastWeek.meals[0].day], ['2027-02-01', '2027-01-18', 'Monday, January 18']);
+      assert.equal((await req('GET', `/${m.lastWeek.files.menu}`)).status, 200);
     });
   });
 

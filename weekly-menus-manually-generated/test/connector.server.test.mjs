@@ -185,4 +185,16 @@ describe('connector', { skip: skipReason }, () => {
       assert.equal((await req('POST', '/api/pantry-recipes', { name: ' ' })).status, 400);
     });
   });
+
+  // Last: it replaces the week the tests above use.
+  test('import_new_week starts the new week and moves the old one to Last Week', async () => {
+    const before = await call('get_this_week');
+    const r = await call('import_new_week', {
+      weekDate: '2027-03-01', weekLabel: 'March week', menuMd: '# A March menu', shoppingListMd: LIST,
+      meals: [{ name: 'Soup', day: 'Monday, March 1', emoji: '🍲' }],
+    });
+    assert.equal(r.weekDate, '2027-03-01');
+    const { body } = await req('GET', '/data.json');
+    assert.deepEqual([body.currentWeek, body.lastWeek.currentWeek, body.lastWeek.weekLabel], ['2027-03-01', WEEK, before.weekLabel]);
+  });
 });

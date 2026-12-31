@@ -4,6 +4,14 @@
 export const CHANGELOG = [
   {
     date: '2026-12-31',
+    title: 'Last Week keeps up again',
+    items: [
+      'When you import a new week, the one you just finished now moves to the Last Week tab. It had been stuck on an old week.',
+      'If an import goes wrong, your current week now stays exactly as it was, so you can simply try again.',
+    ],
+  },
+  {
+    date: '2026-12-31',
     title: 'Important updates now ask you to install them',
     items: [
       'When an update fixes something serious, a “Time to update” message appears and you’ll need to tap “Update now” to keep going. Your checklist and saved prices stay as they are.',

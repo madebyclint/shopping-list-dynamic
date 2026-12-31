@@ -4,6 +4,14 @@ All notable changes to this app are recorded here, one entry per version bump
 in `package.json` (shown in the app's Settings tab and at `/api/meta`). The
 plain-language version people see in the app is `lib/changelog.mjs`.
 
+## 1.0.108 — 2026-12-31
+
+### Fixed
+- `importWeekToDb()` (the app's New Week and Claude's `import_new_week`) runs in
+  one transaction, so a failed import changes nothing.
+- Imports copy the outgoing week into the manifest's `lastWeek`, which nothing had
+  updated. Importing the same week again, or an earlier date, leaves it alone.
+
 ## 1.0.107 — 2026-12-31
 
 ### Added
