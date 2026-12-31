@@ -6,6 +6,9 @@ name: Unit & integration tests
 # deployed connector after a release — this one checks the code before it
 # ships.
 #
+# item-prices.*.test.mjs start their own throwaway Postgres (preinstalled on
+# ubuntu-latest) and never use DATABASE_URL.
+#
 # If a DATABASE_URL secret is configured on this repo, the live-data
 # integrity test also re-parses the most recent weeks straight out of
 # Postgres (the exact bug class that shipped in 1.0.93/1.0.94 — see
@@ -36,6 +39,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install the browser for the Playwright test
+        run: npx playwright install --with-deps chromium
 
       - name: Run tests
         run: npm test

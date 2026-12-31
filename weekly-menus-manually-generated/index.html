@@ -45,12 +45,13 @@
     <button class="tab-btn" data-tab="last">⬅️ Last Week</button>
     <button class="tab-btn" data-tab="menu">🥗 Menu</button>
     <button class="tab-btn" data-tab="list">🛒 Shopping List</button>
-    <button class="tab-btn" data-tab="audit">📊 Audit</button>
+    <button class="tab-btn" data-tab="item-prices">💰 Prices</button>
+    <button class="tab-btn" data-tab="audit" data-legacy-audit hidden>📊 Audit</button>
     <button class="tab-btn" data-tab="events">🎉 Events</button>
     <button class="tab-btn" data-tab="pantry">🏺 Pantry</button>
     <button class="tab-btn" data-tab="history">📅 History</button>
     <button class="tab-btn" data-tab="planning">🍽️ Planning</button>
-    <button class="tab-btn" data-tab="prices">💰 Price List</button>
+    <button class="tab-btn" data-tab="prices" data-legacy-audit hidden>💰 Price List</button>
     <button class="tab-btn" data-tab="archive">📚 Archive</button>
   </div>
 </div>
@@ -66,12 +67,13 @@
       <button class="tab-btn" data-tab="last">⬅️ Last Week</button>
       <button class="tab-btn" data-tab="menu">🥗 Menu</button>
       <button class="tab-btn" data-tab="list">🛒 Shopping List</button>
-      <button class="tab-btn" data-tab="audit">📊 Audit</button>
+      <button class="tab-btn" data-tab="item-prices">💰 Prices</button>
+      <button class="tab-btn" data-tab="audit" data-legacy-audit hidden>📊 Audit</button>
       <button class="tab-btn" data-tab="events">🎉 Events</button>
       <button class="tab-btn" data-tab="pantry">🏺 Pantry</button>
       <button class="tab-btn" data-tab="history">📅 History</button>
       <button class="tab-btn" data-tab="planning">🍽️ Planning</button>
-      <button class="tab-btn" data-tab="prices">💰 Price List</button>
+      <button class="tab-btn" data-tab="prices" data-legacy-audit hidden>💰 Price List</button>
       <button class="tab-btn" data-tab="archive">📚 Archive</button>
     </nav>
     </div>
@@ -179,6 +181,39 @@
       <div style="padding:20px;color:var(--muted);font-size:0.88rem;">Loading ingredients...</div>
     </div>
   </div>
+
+  <!-- PRICES: permanent price + default unit per item ───────────────────── -->
+  <section id="tab-item-prices" class="page">
+    <form class="log-trip-card" id="ip-add-form" autocomplete="off">
+      <h3 class="lt-title">Add an Item</h3>
+      <div class="lt-grid">
+        <div class="lt-field">
+          <label for="ip-add-name">Item</label>
+          <input type="text" id="ip-add-name" placeholder="Name as it appears on your list" maxlength="200" required />
+        </div>
+        <div class="lt-field">
+          <label for="ip-add-price">Price per unit</label>
+          <input type="number" id="ip-add-price" placeholder="0.00" step="0.01" min="0" inputmode="decimal" required />
+        </div>
+        <div class="lt-field">
+          <label for="ip-add-unit">Default unit</label>
+          <input type="text" id="ip-add-unit" list="ip-units" placeholder="each" maxlength="30" />
+        </div>
+        <button class="lt-save-btn" type="submit">Add</button>
+      </div>
+    </form>
+    <datalist id="ip-units">
+      <option value="each"><option value="lb"><option value="oz"><option value="bunch"><option value="bag">
+      <option value="pack"><option value="box"><option value="can"><option value="bottle"><option value="jar">
+      <option value="dozen"><option value="head"><option value="loaf"><option value="gallon">
+    </datalist>
+    <div class="search-wrap">
+      <input type="text" id="ip-search" placeholder="Search saved prices…" aria-label="Search saved prices" autocomplete="off" />
+    </div>
+    <p class="ip-help">Saved prices are permanent and fill in every week's checklist. Changes save as you go.</p>
+    <div id="ip-status" class="lt-status" role="status"></div>
+    <div id="ip-list"><div class="loading"><div class="spinner"></div> Loading prices…</div></div>
+  </section>
 
   <!-- SPEND REPORT ──────────────────────────────────────────────────────── -->
   <section id="tab-audit" class="page">
@@ -455,6 +490,13 @@
 <footer class="app-footer" id="app-footer"></footer>
 
 <script>
+// ── Feature flags ────────────────────────────────────────────────────────────
+// The old audit UI (Log a Trip, spend report, static Price List) is switched
+// off, not removed: set this to true to bring it all back. Spend totals keep
+// saving in the background either way (see clSaveAudit).
+const SHOW_LEGACY_AUDIT = false;
+if (SHOW_LEGACY_AUDIT) document.querySelectorAll('[data-legacy-audit]').forEach(el => { el.hidden = false; });
+
 // ── State ────────────────────────────────────────────────────────────────────
 let _manifest = null;
 let _spendChart     = null;
@@ -905,7 +947,7 @@ function renderHome(m) {
   renderHomeMeals(m);
 
   // Spend summary — full report in Audit tab
-  $('home-spend').innerHTML = `
+  if (SHOW_LEGACY_AUDIT) $('home-spend').innerHTML = `
     <div class="spend-card">
       <h3>💳 Spending</h3>
       <p style="color:var(--muted);text-align:center;padding:0.5rem 1rem 1rem;font-size:0.9rem">
@@ -1107,6 +1149,9 @@ function switchToMenuMeal(mealName) {
 }
 
 function switchTab(tabId, updateHash = true) {
+  // Old #audit / #prices links and bookmarks land on the Prices tab.
+  if (!SHOW_LEGACY_AUDIT && (tabId === 'audit' || tabId === 'prices')) tabId = 'item-prices';
+  if (tabId === 'item-prices') loadItemPrices();
   document.querySelectorAll('.tab-btn').forEach(b => {
     b.classList.toggle('active', b.dataset.tab === tabId);
   });
@@ -1148,10 +1193,113 @@ function switchToLastMenuMeal(mealName) {
   }
 }
 
+// ── Prices tab ────────────────────────────────────────────────────────────────
+let _itemPrices = []; // [{ key, name, price, unit }] from the DB
+
+function ipStatus(msg, ok = true) {
+  $('ip-status').textContent = msg;
+  $('ip-status').className = 'lt-status ' + (ok ? 'lt-ok' : 'lt-err');
+}
+
+async function loadItemPrices() {
+  try {
+    _itemPrices = await fetchJSON('/api/item-prices/details');
+    renderItemPrices();
+  } catch {
+    $('ip-list').textContent = '⚠️ Could not load saved prices.';
+  }
+}
+
+async function ipSave(name, price, unit) {
+  const r = await fetch('/api/item-prices', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, price, unit }),
+  });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const { item } = await r.json();
+  const i = _itemPrices.findIndex(p => p.key === item.key);
+  if (i >= 0) _itemPrices[i] = item; else _itemPrices.push(item);
+  return item;
+}
+
+function renderItemPrices() {
+  const q = $('ip-search').value.toLowerCase().trim();
+  const shown = _itemPrices
+    .filter(p => p.name.toLowerCase().includes(q))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const list = $('ip-list');
+  list.replaceChildren(...shown.map(ipRow));
+  if (!shown.length) list.textContent = q ? 'No matching items.' : 'No saved prices yet. Add one above.';
+}
+
+// Built with DOM calls, not an HTML string, because names are free text.
+function ipRow(item) {
+  const el = (tag, props) => Object.assign(document.createElement(tag), props);
+  const row   = el('div', { className: 'ip-row' });
+  const name  = el('span', { className: 'ip-name', textContent: item.name });
+  const price = el('input', { type: 'number', className: 'ip-price', step: '0.01', min: '0', inputMode: 'decimal', value: item.price.toFixed(2) });
+  const unit  = el('input', { type: 'text', className: 'ip-unit', maxLength: 30, placeholder: 'unit?', value: item.unit || '' });
+  const clear = el('button', { type: 'button', className: 'ip-clear', textContent: '✕', title: 'Clear saved price' });
+  unit.setAttribute('list', 'ip-units');
+  price.setAttribute('aria-label', `Price for ${item.name}`);
+  unit.setAttribute('aria-label', `Unit for ${item.name}`);
+  clear.setAttribute('aria-label', `Clear saved price for ${item.name}`);
+  const reset = () => { price.value = item.price.toFixed(2); unit.value = item.unit || ''; };
+
+  const save = async () => {
+    const p = parseFloat(price.value);
+    if (isNaN(p) || p < 0) { reset(); ipStatus('⚠️ Enter a price of $0 or more.', false); return; }
+    if (!unit.value.trim() && item.unit) unit.value = item.unit; // a unit can be changed, not blanked
+    try {
+      item = await ipSave(item.name, p, unit.value);
+      reset();
+      ipStatus(`✓ Saved ${item.name}: ${fmt(item.price)}${item.unit ? ' / ' + item.unit : ''}`);
+    } catch {
+      reset();
+      ipStatus(`⚠️ Could not save ${item.name}. The old price is unchanged.`, false);
+    }
+  };
+  price.addEventListener('change', save);
+  unit.addEventListener('change', save);
+  clear.addEventListener('click', async () => {
+    if (!confirm(`Clear the saved price for ${item.name}?`)) return;
+    try {
+      const r = await fetch('/api/item-prices/' + encodeURIComponent(item.key), { method: 'DELETE' });
+      if (!r.ok && r.status !== 404) throw new Error('HTTP ' + r.status);
+      _itemPrices = _itemPrices.filter(p => p.key !== item.key);
+      renderItemPrices();
+      ipStatus(`✓ Cleared ${item.name}`);
+    } catch {
+      ipStatus(`⚠️ Could not clear ${item.name}.`, false);
+    }
+  });
+  row.append(name, el('span', { className: 'ip-dollar', textContent: '$' }), price,
+    el('span', { className: 'ip-per', textContent: '/' }), unit, clear);
+  return row;
+}
+
+$('ip-search').addEventListener('input', renderItemPrices);
+$('ip-add-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const name = $('ip-add-name').value.trim();
+  const existing = _itemPrices.find(p => p.key === clNorm(name));
+  if (existing && !confirm(`${existing.name} is already saved at ${fmt(existing.price)}. Replace it?`)) return;
+  try {
+    const item = await ipSave(name, parseFloat($('ip-add-price').value), $('ip-add-unit').value.trim() || 'each');
+    e.target.reset();
+    renderItemPrices();
+    ipStatus(`✓ Saved ${item.name}: ${fmt(item.price)} / ${item.unit}`);
+  } catch {
+    ipStatus(`⚠️ Could not save ${name}.`, false);
+  }
+});
+
 // ── Spend Report ──────────────────────────────────────────────────────────────
 let _auditStoresLoaded = false;
 
 async function loadSpendReport() {
+  if (!SHOW_LEGACY_AUDIT) return;
   const report  = $('audit-report');
   const empty   = $('audit-empty');
   const loading = $('audit-loading');
@@ -2001,12 +2149,17 @@ $('plan-import-text').addEventListener('input', () => {
 // ── Live Checklist ────────────────────────────────────────────────────────────
 let _clItems        = [];
 let _priceMap       = {};
-let _persistedPrices = {};  // master item prices from DB
+let _persistedPrices = {};  // master item prices from DB: normalized name → { price, unit }
 let _clState   = { v: 1, c: [], s: [], x: [], prices: {} };
 let _clWeekKey = '';   // authoritative week key for all saves/loads
 let _clSort    = 'store'; // 'store' | 'meal'
 let _clFilter  = 'all'; // 'all' | 'unchecked'
 let _clSectionFilter = ''; // '' | subgroup name
+
+async function clFetchPrices() {
+  const rows = await fetchJSON('/api/item-prices/details');
+  return Object.fromEntries(rows.map(r => [r.key, { price: r.price, unit: r.unit }]));
+}
 
 // Lazily parse the shopping list so clComputeAudit() works even if the
 // checklist overlay has never been opened.
@@ -2037,8 +2190,7 @@ async function clEnsureParsed() {
   // Load persisted prices if not already loaded
   if (Object.keys(_persistedPrices).length === 0) {
     try {
-      const pr = await fetch('/api/item-prices');
-      if (pr.ok) _persistedPrices = await pr.json();
+      _persistedPrices = await clFetchPrices();
     } catch { /* fall through with empty prices */ }
   }
   clParseMd(_listText);
@@ -2109,11 +2261,13 @@ function clUpdatePrice(idx, raw) {
   // Persist unit price to master store so it carries over to future weeks
   const normName = clNorm(_clItems[idx].displayName || _clItems[idx].name);
   if (normName) {
-    _persistedPrices[normName] = unitVal;
+    // Price and unit travel together: this price is for the unit on this line.
+    const unit = _clItems[idx].unit || 'each';
+    _persistedPrices[normName] = { price: unitVal, unit };
     fetch('/api/item-prices', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: normName, price: unitVal }),
+      body: JSON.stringify({ name: _clItems[idx].displayName || _clItems[idx].name, price: unitVal, unit }),
     }).catch(() => {}); // fire-and-forget
   }
 }
@@ -2736,8 +2890,7 @@ async function openChecklist({ weekKey, listText } = {}) {
   }
   // Load master item prices from DB (persists across weeks)
   try {
-    const pr = await fetch('/api/item-prices');
-    if (pr.ok) _persistedPrices = await pr.json();
+    _persistedPrices = await clFetchPrices();
   } catch { _persistedPrices = {}; }
   _clSort = 'store';
   _clFilter = 'all';

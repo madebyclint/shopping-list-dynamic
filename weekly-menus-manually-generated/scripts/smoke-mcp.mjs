@@ -200,6 +200,7 @@ const EXPECTED_TOOLS = [
   'list_events', 'get_event', 'create_event', 'update_event', 'delete_event',
   'get_event_checklist', 'add_event_checklist_item', 'update_event_checklist_item',
   'remove_event_checklist_item', 'get_event_xray', 'move_event_xray_item',
+  'list_item_prices', 'set_item_prices', 'clear_item_price',
 ];
 const list = await rpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' },
   { token: tokens.access_token, sessionId });

@@ -3,6 +3,30 @@
 All notable changes to this app are recorded here, one entry per version bump
 in `package.json` (shown in the footer of the app and at `/api/meta`).
 
+## 1.0.102 — 2026-12-30
+
+### Added
+- Prices tab: search, add, edit and clear each item's permanent price and
+  default unit. Stored in `item_prices` (new `unit` and `display_name` columns).
+- MCP tools `list_item_prices`, `set_item_prices` and `clear_item_price`.
+- Regression tests for saved prices: parser, REST + MCP, and a Playwright
+  browser test, run against a throwaway Postgres.
+
+### Changed
+- The old audit UI (Log a Trip, spend report, Home spending card) and the static
+  Price List tab are hidden behind `SHOW_LEGACY_AUDIT` in `index.html`. No code
+  or data was removed, and spend totals keep saving in the background.
+
+### Fixed
+- Saved prices are per unit but were used as line totals, ignoring quantity.
+  They are now multiplied when the list uses the same unit; otherwise the list's
+  estimate stands. Prices saved before units existed are not multiplied until
+  they are given a unit.
+- A saved price could apply to a different item sharing its first word
+  ("almond milk" pricing "almond flour"). Names must now match exactly.
+- `npm test` no longer runs the production database's startup migrations, and
+  the CI test workflow installs its dependencies.
+
 ## 1.0.101 — 2026-11-07
 
 ### Fixed

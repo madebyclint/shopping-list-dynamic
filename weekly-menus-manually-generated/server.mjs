@@ -45,7 +45,7 @@ import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import * as z from 'zod/v4';
 // The Live Checklist's own parser — the event checklist tools use it directly so
 // their item indices always match what the client writes to cart_state.
-import { parseShoppingList, clNorm, findItemIndex, xrayOnList, xrayFindItemIndex } from './lib/shopping-list-parser.mjs';
+import { parseShoppingList, clNorm, normUnit, findItemIndex, xrayOnList, xrayFindItemIndex } from './lib/shopping-list-parser.mjs';
 
 // ── Load .env.local as fallback when env vars are missing (local dev) ─────────
 if (!process.env.DATABASE_URL && !process.env.POSTGRES_URL) {
@@ -89,7 +89,8 @@ if (!DB_URL) {
 
 const pool = new Pool({
   connectionString: DB_URL,
-  ssl: DB_URL ? { rejectUnauthorized: false } : false,
+  // DATABASE_SSL=off is for a local Postgres (tests) that doesn't speak TLS.
+  ssl: DB_URL && process.env.DATABASE_SSL !== 'off' ? { rejectUnauthorized: false } : false,
 });
 
 async function initDb() {
@@ -206,6 +207,10 @@ async function initDb() {
     -- Powers the Connections panel: without it there is no way to tell an
     -- actively-used connection from one that authenticated weeks ago.
     ALTER TABLE oauth_tokens ADD COLUMN IF NOT EXISTS last_used_at TIMESTAMPTZ;
+    -- item_prices.price is per "unit". A NULL unit marks a price saved before
+    -- units existed: it may be a line total, so it is never multiplied by qty.
+    ALTER TABLE item_prices ADD COLUMN IF NOT EXISTS display_name TEXT;
+    ALTER TABLE item_prices ADD COLUMN IF NOT EXISTS unit TEXT;
   `);
 }
 
@@ -516,24 +521,89 @@ app.get('/api/item-prices', async (_req, res) => {
   }
 });
 
-// ── PUT /api/item-prices  body: { name, price } ────────────────────────────────
+// ── Item prices: permanent per-unit price + default unit for each item ────────
+// Shared by the Prices tab, the Live Checklist and the item-price MCP tools.
+// Rows are keyed by clNorm(name), the same key the checklist parser looks up.
+const itemPriceRow = r => ({
+  key: r.name, name: r.display_name || r.name, price: parseFloat(r.price), unit: r.unit,
+  updatedAt: r.updated_at,
+});
+
+async function listItemPrices() {
+  const { rows } = await pool.query('SELECT * FROM item_prices ORDER BY name');
+  return rows.map(itemPriceRow);
+}
+
+// Create or update one saved price. Omitted fields keep their current value;
+// `defaultUnit` applies only when neither the caller nor the row has a unit.
+// Returns { item, created }, or null when a new item has no price.
+async function saveItemPrice(db, { name, price, unit, defaultUnit }) {
+  const key = clNorm(name);
+  const cleanUnit = normUnit(unit) || null;
+  const cleanPrice = price == null ? null : Math.round(price * 100) / 100;
+  if (cleanPrice == null) {
+    const { rows } = await db.query(
+      `UPDATE item_prices SET unit = COALESCE($2, unit), updated_at = NOW()
+       WHERE name = $1 RETURNING *`,
+      [key, cleanUnit],
+    );
+    return rows[0] ? { item: itemPriceRow(rows[0]), created: false } : null;
+  }
+  const { rows } = await db.query(
+    `INSERT INTO item_prices AS p (name, display_name, price, unit, updated_at)
+     VALUES ($1, $2, $3, COALESCE($4, $5), NOW())
+     ON CONFLICT (name) DO UPDATE SET
+       price = EXCLUDED.price,
+       unit = COALESCE($4, p.unit, $5),
+       display_name = COALESCE(p.display_name, EXCLUDED.display_name),
+       updated_at = NOW()
+     RETURNING *, (xmax = 0) AS created`,
+    [key, name.replace(/\s*\(.*?\)/g, '').trim(), cleanPrice, cleanUnit, defaultUnit || null],
+  );
+  return { item: itemPriceRow(rows[0]), created: rows[0].created };
+}
+
+async function deleteItemPrice(name) {
+  const { rows } = await pool.query('DELETE FROM item_prices WHERE name = $1 RETURNING *', [clNorm(name)]);
+  return rows[0] ? itemPriceRow(rows[0]) : null;
+}
+
+// ── GET /api/item-prices/details — everything the Prices tab and checklist need
+// (GET /api/item-prices keeps its old name → number shape for cached clients.)
+app.get('/api/item-prices/details', async (_req, res) => {
+  try {
+    res.json(await listItemPrices());
+  } catch (err) {
+    console.error('GET /api/item-prices/details:', err.message);
+    res.status(500).json({ error: 'db_error' });
+  }
+});
+
+// ── PUT /api/item-prices  body: { name, price, unit? } ─────────────────────────
 app.put('/api/item-prices', async (req, res) => {
   try {
-    const name  = String(req.body.name  || '').slice(0, 200).trim();
-    const price = parseFloat(req.body.price);
-    if (!name || isNaN(price) || price < 0) {
+    const name  = String(req.body.name || '').slice(0, 200).trim();
+    const unit  = String(req.body.unit || '').slice(0, 30);
+    const price = Number(req.body.price ?? NaN);
+    if (!clNorm(name) || req.body.price === '' || !Number.isFinite(price) || price < 0) {
       return res.status(400).json({ error: 'invalid_params' });
     }
-    await pool.query(
-      `INSERT INTO item_prices (name, price, updated_at)
-       VALUES ($1, $2, NOW())
-       ON CONFLICT (name)
-       DO UPDATE SET price = EXCLUDED.price, updated_at = NOW()`,
-      [name, price],
-    );
-    res.json({ ok: true });
+    const { item } = await saveItemPrice(pool, { name, price, unit });
+    res.json({ ok: true, item });
   } catch (err) {
     console.error('PUT /api/item-prices:', err.message);
+    res.status(500).json({ error: 'db_error' });
+  }
+});
+
+// ── DELETE /api/item-prices/:name — forget a saved price ───────────────────────
+app.delete('/api/item-prices/:name', async (req, res) => {
+  try {
+    const removed = await deleteItemPrice(req.params.name);
+    if (!removed) return res.status(404).json({ error: 'not_found' });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('DELETE /api/item-prices:', err.message);
     res.status(500).json({ error: 'db_error' });
   }
 });
@@ -3322,6 +3392,84 @@ function buildMcpServer() {
     });
   });
 
+  // Saved prices whose name overlaps `name`, to point Claude at the right entry.
+  const similarPrices = (all, name) => {
+    const key = clNorm(name);
+    return all.filter(p => p.key !== key && key && (p.key.includes(key) || key.includes(p.key)))
+      .slice(0, 5).map(p => p.name);
+  };
+
+  server.registerTool('list_item_prices', {
+    description: "Read-only. Returns the household's saved grocery prices: each item's permanent price per unit and its default unit (lb, bunch, bag, each...). These fill in the Live Checklist every week. A null unit means the price was saved before units existed and may be a line total; confirm it with the user and set a unit with set_item_prices. Call this before writing shopping-list price estimates.",
+    inputSchema: {
+      search: z.string().optional().describe('Only return items whose name contains this text'),
+    },
+  }, async ({ search }) => {
+    const q = clNorm(search || '');
+    const items = (await listItemPrices()).filter(p => p.key.includes(q));
+    return toolJson({ count: items.length, items: items.map(({ key, ...p }) => p) });
+  });
+
+  server.registerTool('set_item_prices', {
+    description: "PERMANENTLY set or reset saved grocery prices and/or default units for one or more items (e.g. \"ground beef is $6.99 a pound now\"). Prices are PER UNIT, never line totals; the checklist multiplies by quantity when the list uses the same unit. Applies to this week's checklist and all future weeks, except items whose price was already changed by hand this week. Existing items keep any field you omit; new items need a price, and the unit defaults to \"each\". Names must match the shopping list exactly to take effect, so check list_item_prices or get_this_week first. All items are saved together or not at all. For a one-week change use edit_shopping_list_item instead.",
+    inputSchema: {
+      items: z.array(z.object({
+        name: z.string().min(1).max(200).describe('Item name as it appears on shopping lists, without quantity'),
+        price: z.number().nonnegative().optional().describe('Price in dollars for ONE unit'),
+        unit: z.string().max(30).optional().describe('Default unit the price is for, e.g. "lb", "bunch", "bag", "each"'),
+      })).min(1).max(100),
+    },
+  }, async ({ items }) => {
+    const before = await listItemPrices();
+    const known = new Set(before.map(p => p.key));
+    const problems = [];
+    for (const it of items) {
+      if (!clNorm(it.name)) problems.push(`"${it.name}" is not a usable item name.`);
+      else if (it.price == null && !normUnit(it.unit)) problems.push(`"${it.name}" needs a price and/or a unit.`);
+      else if (it.price == null && !known.has(clNorm(it.name))) {
+        const similar = similarPrices(before, it.name);
+        problems.push(`"${it.name}" has no saved price yet, so it needs a price.${similar.length ? ` Similar saved items: ${similar.join(', ')}.` : ''}`);
+      }
+    }
+    if (problems.length) return toolError(`Nothing was saved. ${problems.join(' ')}`);
+
+    const saved = [];
+    const db = await pool.connect();
+    try {
+      await db.query('BEGIN');
+      for (const it of items) {
+        const result = await saveItemPrice(db, { ...it, defaultUnit: 'each' });
+        if (!result) throw new Error(`"${it.name}" was removed while saving`);
+        const { key, updatedAt, ...item } = result.item;
+        const similar = result.created ? similarPrices(before, it.name) : [];
+        saved.push({ ...item, created: result.created, ...(similar.length ? { similarExisting: similar } : {}) });
+      }
+      await db.query('COMMIT');
+    } catch (err) {
+      await db.query('ROLLBACK').catch(() => {});
+      console.error('set_item_prices:', err.message);
+      return toolError('Nothing was saved because of a database error. Try again.');
+    } finally {
+      db.release();
+    }
+    return toolJson({ updated: true, items: saved });
+  });
+
+  server.registerTool('clear_item_price', {
+    description: 'Permanently delete one saved price and its default unit, so the item goes back to using each shopping list\'s own estimate. The name must match a saved item exactly (see list_item_prices). To change a price, use set_item_prices instead.',
+    inputSchema: { name: z.string().min(1).describe('Exact saved item name') },
+  }, async ({ name }) => {
+    const removed = await deleteItemPrice(name);
+    if (!removed) {
+      return toolJson({
+        cleared: false, reason: 'not_found',
+        message: `No saved price for "${name}".`,
+        similar: similarPrices(await listItemPrices(), name),
+      });
+    }
+    return toolJson({ cleared: true, name: removed.name, previousPrice: removed.price, previousUnit: removed.unit });
+  });
+
   server.registerTool('set_item_store', {
     description: 'Move an ingredient to a different store/trip section on this week\'s shopping list (e.g. "move avocados to Trader Joe\'s"). Creates the store section if it doesn\'t exist yet. Call get_this_week first to see current store names and exact item names.',
     inputSchema: {
@@ -3438,7 +3586,7 @@ function buildMcpServer() {
   });
 
   server.registerTool('import_new_week', {
-    description: "Write a fully-authored new week live: updates the current week, rolls the old one into \"last week\", writes the new menu and shopping-list markdown, and resolves open planning notes. Call get_meal_history and get_planning_notes first so the plan reflects house rules, recent-meal history, and open notes.",
+    description: "Write a fully-authored new week live: updates the current week, rolls the old one into \"last week\", writes the new menu and shopping-list markdown, and resolves open planning notes. Call get_meal_history and get_planning_notes first so the plan reflects house rules, recent-meal history, and open notes, and list_item_prices so estimates use the household's saved prices.",
     inputSchema: {
       weekDate: z.string().describe('Monday of the new week, YYYY-MM-DD'),
       weekLabel: z.string().optional().describe('e.g. "Mon Aug 10 - Fri Aug 14, 2026"'),

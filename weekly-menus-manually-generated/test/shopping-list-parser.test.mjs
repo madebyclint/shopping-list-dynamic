@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseShoppingList, clNorm, clNormMeal, clParseMeals, findItemIndex, xrayOnList, xrayFindItemIndex } from '../lib/shopping-list-parser.mjs';
+import { parseShoppingList, normUnit, clNorm, clNormMeal, clParseMeals, findItemIndex, xrayOnList, xrayFindItemIndex } from '../lib/shopping-list-parser.mjs';
 
 describe('parseShoppingList — plain-caps category format (regression: blank checklist)', () => {
   // This is the exact shape that shipped 2026-09 and broke the Live
@@ -172,6 +172,69 @@ describe('parseShoppingList — edge cases', () => {
 - Rice`;
     const { items } = parseShoppingList(md, { persistedPrices: { rice: 2.5 } });
     assert.equal(items[0].price, 2.5);
+  });
+});
+
+describe('parseShoppingList — saved (permanent) prices', () => {
+  // Same shape as the real weekly lists: an estimate section, then the trip section.
+  const list = (estimate, trip) => `## Shopping List — Week of Dec 28, 2026 — $10.00
+
+🥬 PRODUCE
+${estimate}
+
+## Shopping List by Trip
+
+### Brooklyn market
+
+${trip}`;
+  const first = (md, persistedPrices) => parseShoppingList(md, { persistedPrices }).items[0];
+  const grapes = list('- Grapes — Ragu — 2 lb — $3.50/lb — $7.00', '- Grapes (2 lb) — Ragu');
+
+  test('multiplies a per-unit price by the quantity (regression: qty was ignored)', () => {
+    const item = first(grapes, { grapes: { price: 4, unit: 'lb' } });
+    assert.equal(item.price, 8);
+    assert.equal(item.unitCost, 4);
+  });
+
+  test('treats unit spellings as the same unit', () => {
+    const md = list('- Green onions — Noodles — 2 bunches — $1.50 — $3.00', '- Green onions (2 bunches) — Noodles');
+    assert.equal(first(md, { 'green onions': { price: 2, unit: 'bunch' } }).price, 4);
+  });
+
+  test('keeps the list estimate when the units differ', () => {
+    assert.equal(first(grapes, { grapes: { price: 4, unit: 'bag' } }).price, 7);
+  });
+
+  test('counts a bare number as "each"', () => {
+    const md = list('- Eggplant — Satay — 2 — $3.00 — $6.00', '- Eggplant (2) — Satay');
+    assert.equal(first(md, { eggplant: { price: 2.5, unit: 'each' } }).price, 5);
+    assert.equal(first(md, { eggplant: { price: 2.5, unit: 'lb' } }).price, 6);
+  });
+
+  test('does not guess when the quantity has a unit it cannot read', () => {
+    const md = list('- Green beans — Pie — 1¼ lb — $3.99/lb — $4.99', '- Green beans (1¼ lb) — Pie');
+    assert.equal(first(md, { 'green beans': { price: 9, unit: 'each' } }).price, 4.99);
+  });
+
+  test('fills in the default unit when the list gives no quantity', () => {
+    const item = first(list('', '- Grapes — Ragu'), { grapes: { price: 4, unit: 'lb' } });
+    assert.equal(item.unit, 'lb');
+    assert.equal(item.price, 4);
+  });
+
+  test('never multiplies a legacy price that has no unit', () => {
+    assert.equal(first(grapes, { grapes: { price: 9, unit: null } }).price, 9);
+    assert.equal(first(grapes, { grapes: 9 }).price, 9);
+  });
+
+  test('does not leak onto a similarly named item (regression: prefix match)', () => {
+    const md = list('- Almond flour — Cake — 1 bag — $11.00 — $11.00', '- Almond flour (1 bag) — Cake');
+    assert.equal(first(md, { 'almond milk': { price: 6.49, unit: 'bag' } }).price, 11);
+  });
+
+  test('normUnit canonicalizes common spellings', () => {
+    const cases = { lbs: 'lb', Pounds: 'lb', bunches: 'bunch', boxes: 'box', loaves: 'loaf', ea: 'each', ct: 'each', packages: 'pack', bags: 'bag', '': '' };
+    for (const [input, want] of Object.entries(cases)) assert.equal(normUnit(input), want, input);
   });
 });
 

@@ -1955,6 +1955,42 @@ button {
   border-color: var(--accent);
 }
 
+/* ── Prices tab ───────────────────────────────────────────────── */
+[data-legacy-audit][hidden] { display: none !important; }
+.ip-help { color: var(--muted); font-size: 0.82rem; margin: 0 0 4px; }
+.ip-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+.ip-name { flex: 1; min-width: 0; font-size: 0.92rem; overflow-wrap: anywhere; }
+.ip-dollar, .ip-per { color: var(--muted); font-size: 0.85rem; }
+/* 16px text stops iOS zooming in when a field is focused */
+.ip-row input {
+  height: 38px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 16px;
+  background: var(--bg);
+  color: var(--text);
+  box-sizing: border-box;
+}
+.ip-row .ip-price { width: 84px; text-align: right; }
+.ip-row .ip-unit { width: 88px; }
+.ip-clear {
+  width: 34px;
+  height: 38px;
+  border: none;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+.ip-clear:hover { color: #c0392b; }
+
 /* ── Price list search ────────────────────────────────────────── */
 .search-wrap {
   position: relative;

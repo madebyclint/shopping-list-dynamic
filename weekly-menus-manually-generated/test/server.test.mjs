@@ -16,13 +16,12 @@ const BASE = `http://localhost:${PORT}`;
 let child;
 
 before(async () => {
-  // No DB env overrides here: server.mjs's DB routes are lazy (pg.Pool only
-  // connects on first query), and none of the routes this test hits touch
-  // the DB, so it doesn't matter whether DATABASE_URL resolves to a real
-  // value (via ../.env.local, same fallback server.mjs uses) or nothing.
+  // Point the DB somewhere that can't connect. Left unset, server.mjs falls
+  // back to ../.env.local and runs initDb() against PRODUCTION just because
+  // someone ran the tests. None of the routes this file hits need the DB.
   child = spawn(process.execPath, ['server.mjs'], {
     cwd: path.join(__dirname, '..'),
-    env: { ...process.env, PORT: String(PORT) },
+    env: { ...process.env, PORT: String(PORT), DATABASE_URL: 'postgres://nobody@127.0.0.1:1/none' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 

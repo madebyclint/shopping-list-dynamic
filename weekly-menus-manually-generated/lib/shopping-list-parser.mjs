@@ -106,20 +106,34 @@ export function findItemIndex(items, name) {
   return bestIdx;
 }
 
-// Look up a fallback price for an item that had no inline $amount, checking
-// persisted master prices first (exact, then prefix match) and falling back
-// to the price map built from this week's own markdown.
-function lookupPrice(name, priceMap, persistedPrices) {
-  const norm = clNorm(name);
-  if (persistedPrices[norm] != null) return persistedPrices[norm];
-  const words = norm.split(' ').filter(Boolean);
-  for (let len = Math.min(words.length, 4); len >= 1; len--) {
-    const prefix = words.slice(0, len).join(' ');
-    if (prefix.length < 3) continue;
-    for (const [k, p] of Object.entries(persistedPrices)) {
-      if (k.split(' ').slice(0, len).join(' ') === prefix) return p;
-    }
-  }
+const UNIT_ALIASES = {
+  ea: 'each', ct: 'each', count: 'each', piece: 'each', pc: 'each',
+  pound: 'lb', ounce: 'oz', pkg: 'pack', package: 'pack', pk: 'pack',
+  gal: 'gallon', loave: 'loaf',
+};
+
+// Canonical form of a unit so "lbs", "Pounds" and "lb" compare equal.
+// Returns '' for an empty/missing unit.
+export function normUnit(unit) {
+  let u = String(unit || '').toLowerCase().replace(/[^a-z0-9\s]/g, '').trim().replace(/\s+/g, ' ');
+  if (/(?:ch|sh|x|ss)es$/.test(u)) u = u.slice(0, -2);
+  else if (/[^s]s$/.test(u)) u = u.slice(0, -1);
+  return UNIT_ALIASES[u] || u;
+}
+
+// The master price saved for exactly this item, as { price, unit }, or null.
+// Deliberately no prefix matching: a saved price is permanent, so "almond milk"
+// must never end up pricing "almond flour".
+function savedPriceFor(name, persistedPrices) {
+  const key = clNorm(name);
+  const saved = Object.hasOwn(persistedPrices, key) ? persistedPrices[key] : null;
+  if (saved == null) return null;
+  return typeof saved === 'object' ? saved : { price: saved, unit: null };
+}
+
+// Look up an item's price in the map built from this week's own markdown.
+function lookupPrice(name, priceMap) {
+  const words = clNorm(name).split(' ').filter(Boolean);
   for (let len = Math.min(words.length, 4); len >= 1; len--) {
     const prefix = words.slice(0, len).join(' ');
     if (prefix.length < 3) continue;
@@ -130,11 +144,28 @@ function lookupPrice(name, priceMap, persistedPrices) {
   return null;
 }
 
+// Work out an item's unit and LINE TOTAL. Saved prices are per unit, so they
+// are multiplied by the quantity, but only when the list counts the item in
+// the same unit; otherwise the list's own estimate stands.
+function priceItem({ name, qtyStr, qtyN, unit }, priceMap, persistedPrices) {
+  const saved = savedPriceFor(name, persistedPrices);
+  if (!saved) return { unit, price: lookupPrice(name, priceMap) };
+  // Saved before units existed: it may be a line total, so don't multiply it.
+  if (!saved.unit) return { unit, price: saved.price };
+  const savedUnit = normUnit(saved.unit);
+  if (!qtyStr) unit = savedUnit === 'each' ? '' : saved.unit; // list gives no quantity: use the default unit
+  // "(3)" counts pieces; "(1¼ lb)" has a unit the parser couldn't read.
+  const listUnit = normUnit(unit) || (/[a-z]/i.test(qtyStr) ? null : 'each');
+  if (listUnit !== savedUnit) return { unit, price: lookupPrice(name, priceMap) };
+  return { unit, price: parseFloat((saved.price * qtyN).toFixed(2)) };
+}
+
 /**
  * Parse a week's shopping-list markdown into checklist items.
  *
  * @param {string} md - the full shopping-list markdown
- * @param {{persistedPrices?: Record<string, number>}} [opts]
+ * @param {{persistedPrices?: Record<string, number | {price: number, unit: string|null}>}} [opts] -
+ *   master prices keyed by clNorm(name); a bare number is a price with no unit
  * @returns {{items: object[], priceMap: Record<string, number>, hasStoreSections: boolean}}
  */
 export function parseShoppingList(md, opts = {}) {
@@ -206,10 +237,12 @@ export function parseShoppingList(md, opts = {}) {
       const qtyStr = qtyMatch ? qtyMatch[1] : '';
       const qtyNumM = qtyStr.match(/(\d+\.?\d*)/);
       const qtyN = qtyNumM ? parseFloat(qtyNumM[1]) : 1;
-      const unit = qtyStr.replace(/^[\d.\s–—~-]+/, '').match(/^([\w]+)/)?.[1] || '';
+      let unit = qtyStr.replace(/^[\d.\s–—~-]+/, '').match(/^([\w]+)/)?.[1] || '';
       // Extract price: take the last $amount on the line (handles trailing bold totals like "~$3.00 ea — **~$6.00**")
       const priceMatches = [...raw.matchAll(/\$([\d.]+)/g)];
-      const price = priceMatches.length ? parseFloat(priceMatches[priceMatches.length - 1][1]) : lookupPrice(displayName, priceMap, persistedPrices);
+      let price;
+      if (priceMatches.length) price = parseFloat(priceMatches[priceMatches.length - 1][1]);
+      else ({ price, unit } = priceItem({ name: displayName, qtyStr, qtyN, unit }, priceMap, persistedPrices));
       const unitCost = (price != null && qtyN > 0) ? price / qtyN : null;
       items.push({ name: raw, displayName, qtyStr, qtyN, unit, unitCost, price,
         meal: clNormMeal(rawMealStr), meals: clParseMeals(rawMealStr), store: 'Groceries', subgroup });
@@ -243,13 +276,14 @@ export function parseShoppingList(md, opts = {}) {
       const qtyNumM = qtyStr.match(/(\d+\.?\d*)/);
       const qtyN = qtyNumM ? parseFloat(qtyNumM[1]) : 1;
       // Unit: first word(s) after the number
-      const unit = qtyStr.replace(/^[\d.\s–—~-]+/, '').match(/^([\w]+)/)?.[1] || '';
+      let unit = qtyStr.replace(/^[\d.\s–—~-]+/, '').match(/^([\w]+)/)?.[1] || '';
       // Display name: clean name without parenthetical or meal annotation
       const displayName = name.replace(/\s*\(.*?\)/g, '').replace(/\s*—.*$/, '').trim();
       // Extract meal directly from the line (e.g. "Beef short ribs — Maggi Ribs") falling back to map
       const mealFromLine = name.match(/—\s*(.+)$/)?.[1]?.trim() || '';
       const rawMealStr = mealFromLine || rawMealMap[normClean] || '';
-      const price = lookupPrice(clean, priceMap, persistedPrices);
+      let price;
+      ({ price, unit } = priceItem({ name: clean, qtyStr, qtyN, unit }, priceMap, persistedPrices));
       const unitCost = (price != null && qtyN > 0) ? price / qtyN : null;
       if (seenNames.has(normClean)) return; // skip duplicate from alt-store sections
       seenNames.add(normClean);

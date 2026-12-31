@@ -237,8 +237,8 @@ node --import ./scripts/no-global-crypto.mjs server.mjs
 npm test
 ```
 
-Runs on Node's built-in test runner (`node --test`, Node ≥20) — no extra
-dependencies. Lives in `test/`:
+Runs on Node's built-in test runner (`node --test`, Node ≥20). The browser test
+also needs `npx playwright install chromium`. Lives in `test/`:
 
 - **`shopping-list-parser.test.mjs`** — unit tests for
   `lib/shopping-list-parser.mjs`, the markdown → checklist-item parser. This
@@ -258,6 +258,11 @@ dependencies. Lives in `test/`:
 - **`server.test.mjs`** — boots `server.mjs` as a child process and hits
   `/health`, `/api/meta`, `/`, and a 404 route over real HTTP, to catch a
   startup crash a pure unit test wouldn't see.
+- **`item-prices.server.test.mjs`** / **`item-prices.browser.test.mjs`** — saved
+  prices through the REST API and MCP tools, and the Prices tab plus Live
+  Checklist in a real browser (Playwright). `test-helpers/app.mjs` starts a
+  throwaway Postgres for them, so they never touch real data. They skip
+  themselves locally if Postgres or Chromium isn't installed.
 
 `lib/shopping-list-parser.mjs` is loaded into the browser too (as an ES
 module, hung off `window.ShoppingListParser` — see the `<script
@@ -276,7 +281,7 @@ a release rather than the code before it ships.
 |-------|------|
 | `server.mjs` | Express app: dashboard, JSON API, OAuth server, MCP server |
 | Postgres | Source of truth. The dashboard reads the DB, not the files on disk. |
-| `index.html` | Dashboard — menu, shopping list, audit, history, archive, prices |
+| `index.html` | Dashboard — menu, shopping list, prices, history, archive (audit is hidden, see `SHOW_LEGACY_AUDIT`) |
 | `menus/`, `shopping-lists/`, `data.json` | Legacy on-disk copies, pushed up by `npm run migrate` |
 | `INSTRUCTIONS.md` | House rules + output format, served to Claude by `get_meal_history` |
 
