@@ -1,64 +1,65 @@
 /**
  * Brooklyn Kitchen — Service Worker
  *
- * Strategy: network-first for everything (app is DB-backed and real-time).
- * Static shell (HTML + CSS) is cached so the app at least opens offline.
+ * scripts/build.mjs fills in the two SHELL_ constants, so every build has its
+ * own cache. Only built (production) pages register this worker.
+ *
+ * - App files (SHELL_FILES): from this build's cache, then network.
+ * - Week data (menus, lists…): network first, with the last copy kept for
+ *   offline use in a separate cache that survives app updates.
+ * - Everything else is left alone: /api/ (including /api/version), /version.json,
+ *   and server-owned pages such as /authorize, /mcp and /masterchef.
  */
 
-const CACHE_NAME   = 'brooklyn-kitchen-v1';
-const SHELL_ASSETS = ['/', '/styles.css'];
+const SHELL_CACHE = 'brooklyn-kitchen-dev';
+const SHELL_FILES = [];
+const DATA_CACHE  = 'brooklyn-kitchen-data';
+const DATA_PATHS  = /^\/(data\.json|meals-ingredients\.json|meal-history\.md|price-list\.md|(menus|shopping-lists|shopping-audits)\/.+\.(md|json))$/;
 
-// ── Install: pre-cache the app shell ─────────────────────────────────────────
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS)),
+    caches.open(SHELL_CACHE)
+      // 'reload' skips the browser's HTTP cache, so a new build never precaches old files
+      .then((cache) => cache.addAll(SHELL_FILES.map((url) => new Request(url, { cache: 'reload' }))))
+      .then(() => self.skipWaiting()),
   );
-  self.skipWaiting();
 });
 
-// ── Activate: remove stale caches ────────────────────────────────────────────
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches
-      .keys()
-      .then((keys) =>
-        Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))),
-      ),
+    caches.keys()
+      .then((keys) => Promise.all(
+        keys.filter((k) => k.startsWith('brooklyn-kitchen-') && k !== SHELL_CACHE && k !== DATA_CACHE)
+          .map((k) => caches.delete(k)),
+      ))
+      .then(() => self.clients.claim()),
   );
-  self.clients.claim();
 });
 
-// ── Fetch: network-first; fall back to cache for page navigations ─────────────
+async function shellFile(request, path) {
+  const cache = await caches.open(SHELL_CACHE);
+  return (await cache.match(path)) || fetch(request);
+}
+
+async function weekData(request, path) {
+  const cache = await caches.open(DATA_CACHE);
+  try {
+    const res = await fetch(request);
+    if (res.ok) await cache.put(path, res.clone()).catch(() => {}); // e.g. storage full
+    return res;
+  } catch (err) {
+    const saved = await cache.match(path);
+    if (saved) return saved;
+    throw err;
+  }
+}
+
 self.addEventListener('fetch', (event) => {
-  // Only intercept same-origin GET requests
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
 
-  // For API / SSE endpoints always go to network (never cache)
-  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/events')) return;
-
-  if (event.request.mode === 'navigate') {
-    // Navigation: network first, fall back to cached shell
-    event.respondWith(
-      fetch(event.request)
-        .then((res) => {
-          const clone = res.clone();
-          caches.open(CACHE_NAME).then((c) => c.put(event.request, clone));
-          return res;
-        })
-        .catch(() => caches.match('/') ?? caches.match(event.request)),
-    );
-  } else {
-    // Static assets: network first, update cache, fall back to cache
-    event.respondWith(
-      fetch(event.request)
-        .then((res) => {
-          const clone = res.clone();
-          caches.open(CACHE_NAME).then((c) => c.put(event.request, clone));
-          return res;
-        })
-        .catch(() => caches.match(event.request)),
-    );
-  }
+  const path = url.pathname === '/index.html' ? '/' : url.pathname;
+  if (SHELL_FILES.includes(path)) event.respondWith(shellFile(event.request, path));
+  else if (DATA_PATHS.test(path)) event.respondWith(weekData(event.request, path));
 });

@@ -1,7 +1,26 @@
 # Changelog
 
 All notable changes to this app are recorded here, one entry per version bump
-in `package.json` (shown in the footer of the app and at `/api/meta`).
+in `package.json` (shown in the app's Settings tab and at `/api/meta`). The
+plain-language version people see in the app is `lib/changelog.mjs`.
+
+## 1.0.103 — 2026-12-30
+
+### Added
+- Build step (`npm run build`, run by Railway) that writes `dist/` with
+  `{ version, commit, builtAt }` stamped into the page and `version.json`.
+  Production serves `dist/`; development still serves the source files.
+- `GET /api/version`: the live build. Settings compares its `builtAt` with the
+  running page's and offers "Update now".
+- Settings tab with a What's new page (`lib/changelog.mjs`) and version footer.
+- `npm run deploy`: pushes `main` and waits until it is live, refusing
+  uncommitted app changes.
+
+### Changed
+- Service worker: each build precaches its own app files and serves them
+  cache-first. Week data stays network-first and its offline copy survives
+  updates. It no longer touches server-owned pages such as `/authorize`.
+- The service worker is registered only for built pages, not in development.
 
 ## 1.0.102 — 2026-12-30
 

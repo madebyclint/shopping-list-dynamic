@@ -5,7 +5,7 @@ import { describe, test, before, after, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { chromium } from 'playwright';
-import { startApp, seedWeek, skipReason } from '../test-helpers/app.mjs';
+import { startApp, seedWeek, skipReason, stubCdn } from '../test-helpers/app.mjs';
 
 const noBrowser = existsSync(chromium.executablePath()) || process.env.CI
   ? false : 'Chromium is not installed (npx playwright install chromium)';
@@ -41,10 +41,7 @@ describe('Prices tab in the browser', { skip: skipReason || noBrowser }, () => {
     page.setDefaultTimeout(10_000);
     errors = [];
     page.on('pageerror', e => errors.push(e.message));
-    // Don't depend on the CDN: these tests need neither markdown nor charts.
-    await page.route('https://cdn.jsdelivr.net/**', r => r.fulfill({
-      contentType: 'text/javascript', body: r.request().url().includes('marked') ? 'window.marked = { parse: t => t };' : '',
-    }));
+    await stubCdn(page);
   });
   afterEach(async () => {
     await page.close();

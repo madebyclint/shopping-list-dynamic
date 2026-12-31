@@ -1,0 +1,55 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describeBuild, isNewer } from '../lib/app-version.mjs';
+import { CHANGELOG, formatEntryDate } from '../lib/changelog.mjs';
+
+const build = { version: '1.0.0', commit: 'abc1234', builtAt: new Date(2026, 11, 30, 9, 15).toISOString() };
+
+test('describeBuild names the version, commit and local build time', () => {
+  assert.equal(describeBuild(build), 'Version 1.0.0 (abc1234) · updated Dec 30, 2026, 9:15 AM');
+  assert.equal(describeBuild({ ...build, commit: '' }), 'Version 1.0.0 · updated Dec 30, 2026, 9:15 AM');
+  assert.equal(describeBuild(null), 'Development build');
+});
+
+test('build time decides what is newer, not the version number', () => {
+  assert.equal(isNewer({ ...build, builtAt: '2027-01-01T00:00:00Z' }, build), true);
+  assert.equal(isNewer({ ...build, version: '9.9.9' }, build), false);
+  assert.equal(isNewer({ ...build, builtAt: '2020-01-01T00:00:00Z' }, build), false);
+  assert.equal(isNewer({ ...build, builtAt: null }, build), false);
+  assert.equal(isNewer(null, build), false);
+  assert.equal(isNewer({ ...build, builtAt: '2027-01-01T00:00:00Z' }, null), false);
+});
+
+test('changelog entries are complete and newest first', () => {
+  const dates = CHANGELOG.map(e => e.date);
+  assert.deepEqual(dates, [...dates].sort().reverse());
+  for (const e of CHANGELOG) {
+    assert.match(e.date, /^\d{4}-\d{2}-\d{2}$/);
+    assert.ok(e.title && e.items.length);
+  }
+});
+
+test('changelog dates are local, not shifted by UTC', () => {
+  assert.equal(formatEntryDate('2026-12-30'), 'Dec 30, 2026');
+});
+
+test('the deploy script refuses uncommitted changes and other branches', t => {
+  const repo = mkdtempSync(path.join(os.tmpdir(), 'bk-deploy-'));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: repo, stdio: 'ignore' });
+  const check = () => spawnSync(process.execPath, ['scripts/deploy.mjs', '--check'], { cwd: repo, encoding: 'utf8' });
+  mkdirSync(path.join(repo, 'scripts'));
+  cpSync('scripts/deploy.mjs', path.join(repo, 'scripts/deploy.mjs'));
+  git('init', '-b', 'main'); git('add', '.'); git('commit', '-m', 'x');
+  assert.equal(check().status, 0);
+  writeFileSync(path.join(repo, 'new.txt'), 'x');
+  assert.equal(check().status, 1);
+  assert.match(check().stderr, /new\.txt/);
+  rmSync(path.join(repo, 'new.txt'));
+  git('switch', '-c', 'other');
+  assert.match(check().stderr, /"other"/);
+});

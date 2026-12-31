@@ -28,11 +28,12 @@ Claude registers itself automatically (dynamic client registration) — there's 
 secret to configure.
 
 **4. Enable it in a chat.** Open the tools menu and turn on Brooklyn Kitchen. You should see
-24 tools:
+28 tools:
 
 | Area | Tools |
 |------|-------|
-| This week | `get_this_week`, `add_shopping_item`, `update_shopping_item`, `edit_shopping_list_item`, `set_item_store` |
+| This week | `get_this_week`, `add_shopping_item`, `update_shopping_item`, `edit_shopping_list_item`, `set_item_store`, `update_this_week` |
+| Saved prices | `list_item_prices`, `set_item_prices`, `clear_item_price` |
 | Planning | `get_meal_history`, `get_planning_notes`, `add_planning_note`, `import_new_week` |
 | Pantry | `list_pantry_recipes`, `add_pantry_recipe`, `update_pantry_recipe`, `delete_pantry_recipe` |
 | Events | `list_events`, `get_event`, `create_event`, `update_event` (fields, store receipts, X-Ray), `delete_event` |
@@ -57,6 +58,25 @@ Postgres, not in process memory.
   don't exist.
 - **`DATABASE_URL` / `POSTGRES_URL`** must be set. OAuth state lives in Postgres now, so
   without it nothing can connect at all.
+
+---
+
+## Building and Deploying
+
+```bash
+npm run deploy
+```
+
+Pushes `main` and waits for it to go live. It refuses uncommitted changes in this folder, so the
+commit shown in Settings is what shipped. Railway deploys on every push to `main`, so a plain
+`git push` does the same without the check.
+
+On Railway, `npm run build` writes `dist/`: the browser files stamped with version, commit and
+build time, plus a service worker that precaches them. `server.mjs` serves `dist/` in production
+only. Locally it serves the source files, and Settings says "Development build".
+
+An installed app opens from its cached build. Settings compares its build time with
+`GET /api/version` and shows **Update now** when the live build is later.
 
 ---
 
@@ -263,6 +283,9 @@ also needs `npx playwright install chromium`. Lives in `test/`:
   Checklist in a real browser (Playwright). `test-helpers/app.mjs` starts a
   throwaway Postgres for them, so they never touch real data. They skip
   themselves locally if Postgres or Chromium isn't installed.
+- **`app-version.test.mjs`** / **`app-update.browser.test.mjs`** — build
+  stamps, What's new, and a real update: open build A, deploy build B, tap
+  Update now, and check B is running with saved data intact.
 
 `lib/shopping-list-parser.mjs` is loaded into the browser too (as an ES
 module, hung off `window.ShoppingListParser` — see the `<script

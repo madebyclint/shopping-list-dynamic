@@ -32,7 +32,7 @@ const freePort = () => new Promise((resolve, reject) => {
   });
 });
 
-export async function startApp() {
+export async function startApp({ env = {} } = {}) {
   if (!pgBin) throw new Error('Postgres is not installed (needs initdb and pg_ctl)');
   const dir = mkdtempSync(path.join(os.tmpdir(), 'bk-test-'));
   const data = path.join(dir, 'data');
@@ -70,7 +70,7 @@ export async function startApp() {
     child = spawn(process.execPath, ['server.mjs'], {
       cwd: APP_DIR,
       env: { ...process.env, PORT: String(port), PUBLIC_URL: base, DATABASE_URL: url, POSTGRES_URL: url,
-        DATABASE_SSL: 'off', MCP_ACCESS_TOKENS: `test:${MCP_TOKEN}` },
+        DATABASE_SSL: 'off', MCP_ACCESS_TOKENS: `test:${MCP_TOKEN}`, ...env },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     child.stdout.on('data', d => { out += d; });
@@ -99,3 +99,8 @@ export async function seedWeek(pool, weekDate, listMd) {
   await pool.query('INSERT INTO weekly_menus (week_date, content_md) VALUES ($1, $2)', [weekDate, '# Test menu']);
   await pool.query('INSERT INTO shopping_lists (week_date, content_md) VALUES ($1, $2)', [weekDate, listMd]);
 }
+
+// The page's CDN scripts, stubbed: these tests need neither markdown nor charts.
+export const stubCdn = target => target.route('https://cdn.jsdelivr.net/**', r => r.fulfill({
+  contentType: 'text/javascript', body: r.request().url().includes('marked') ? 'window.marked = { parse: t => t };' : '',
+}));

@@ -22,6 +22,16 @@
     import { parseShoppingList, clNorm, xrayOnList } from './lib/shopping-list-parser.mjs';
     window.ShoppingListParser = { parseShoppingList, clNorm, xrayOnList };
   </script>
+  <!-- scripts/build.mjs replaces null with { version, commit, builtAt } -->
+  <script>window.APP_BUILD = null;</script>
+  <script type="module">
+    import { describeBuild, registerServiceWorker } from './lib/app-version.mjs';
+    import { initSettings, openSettings } from './lib/settings.mjs';
+    window.AppSettings = { open: openSettings };
+    for (const id of ['app-footer', 'cl-footer']) document.getElementById(id).textContent = describeBuild();
+    initSettings();
+    registerServiceWorker();
+  </script>
   <link rel="stylesheet" href="styles.css" />
 </head>
 
@@ -53,6 +63,7 @@
     <button class="tab-btn" data-tab="planning">🍽️ Planning</button>
     <button class="tab-btn" data-tab="prices" data-legacy-audit hidden>💰 Price List</button>
     <button class="tab-btn" data-tab="archive">📚 Archive</button>
+    <button class="tab-btn" data-tab="settings">⚙️ Settings</button>
   </div>
 </div>
 
@@ -75,6 +86,7 @@
       <button class="tab-btn" data-tab="planning">🍽️ Planning</button>
       <button class="tab-btn" data-tab="prices" data-legacy-audit hidden>💰 Price List</button>
       <button class="tab-btn" data-tab="archive">📚 Archive</button>
+      <button class="tab-btn" data-tab="settings">⚙️ Settings</button>
     </nav>
     </div>
     <button class="nav-hamburger" id="navHamburger" aria-label="Open menu" aria-expanded="false">
@@ -483,7 +495,30 @@
     </div>
   </section>
 
+  <!-- SETTINGS ──────────────────────────────────────────────────────────── -->
+  <section id="tab-settings" class="page">
+    <div class="log-trip-card">
+      <h3 class="lt-title">What’s new</h3>
+      <p class="whats-new-date" id="whats-new-date"></p>
+      <p class="whats-new-title" id="whats-new-title"></p>
+      <button class="list-btn list-btn-checklist" id="changelog-open" type="button">See all changes</button>
+    </div>
+    <div class="version-footer">
+      <button class="list-btn list-btn-checklist" id="update-btn" type="button" hidden>A newer version is ready · Update now</button>
+      <p id="version-text"></p>
+    </div>
+  </section>
+
 </main>
+
+<!-- Every changelog entry, full screen -->
+<dialog id="changelog-page" aria-labelledby="changelog-heading">
+  <div class="changelog-header">
+    <h2 id="changelog-heading">What’s new</h2>
+    <button class="list-btn list-btn-checklist" id="changelog-close" type="button">Close</button>
+  </div>
+  <div id="changelog-list"></div>
+</dialog>
 
 <div id="copy-toast">🔗 Link copied!</div>
 
@@ -1152,6 +1187,8 @@ function switchTab(tabId, updateHash = true) {
   // Old #audit / #prices links and bookmarks land on the Prices tab.
   if (!SHOW_LEGACY_AUDIT && (tabId === 'audit' || tabId === 'prices')) tabId = 'item-prices';
   if (tabId === 'item-prices') loadItemPrices();
+  if (tabId === 'settings') window.AppSettings?.open();
+  $('app-footer').hidden = tabId === 'settings'; // Settings has its own version line
   document.querySelectorAll('.tab-btn').forEach(b => {
     b.classList.toggle('active', b.dataset.tab === tabId);
   });
@@ -4434,31 +4471,7 @@ document.querySelectorAll('.tab-btn[data-tab="pantry"]').forEach(btn => {
 });
 
 // ── Run ───────────────────────────────────────────────────────────────────────
-$('app-footer').textContent = 'Brooklyn Kitchen';
-fetch('/api/meta')
-  .then(r => r.ok ? r.json() : null)
-  .then(meta => {
-    if (!meta) return;
-    const ts = new Date(meta.deployedAt).toLocaleString('en-US', {
-      month: 'short', day: 'numeric', year: 'numeric',
-      hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
-    });
-    const env = meta.env !== 'production' ? ` · ${meta.env}` : '';
-    const versionLine = `v${meta.version}${env} · deployed ${ts}`;
-    $('app-footer').textContent = versionLine;
-    const clFooter = $('cl-footer');
-    if (clFooter) clFooter.textContent = versionLine;
-  })
-  .catch(() => { /* footer stays as static label */ });
-
 init();
-</script>
-<script>
-  if ('serviceWorker' in navigator) {
-    window.addEventListener('load', () => {
-      navigator.serviceWorker.register('/service-worker.js');
-    });
-  }
 </script>
 </body>
 </html>

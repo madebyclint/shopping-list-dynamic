@@ -2710,3 +2710,40 @@ button {
   width: 100%; transition: background .15s, border-color .15s; }
 .ev-menu-recipe-btn:hover { background: var(--hover-bg, #f5f5f5); border-color: var(--accent, #4caf50); }
 .ev-recipe-highlight { background: #fffbe6 !important; transition: background 1.5s ease; }
+
+/* ── Settings tab ─────────────────────────────────────────────── */
+.whats-new-date { color: var(--muted); font-size: 0.8rem; margin: 0; }
+.whats-new-title { font-weight: 600; margin: 2px 0 14px; }
+.version-footer {
+  margin-top: 40px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+.version-footer p { margin: 14px 0 0; user-select: text; -webkit-user-select: text; }
+.version-footer button:disabled { opacity: .55; cursor: default; }
+#changelog-page {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border: none;
+  padding: 0 max(20px, calc((100% - 680px) / 2)) 40px;
+  background: var(--bg);
+  color: var(--text);
+  box-sizing: border-box;
+}
+.changelog-header {
+  position: sticky;
+  top: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: calc(16px + env(safe-area-inset-top)) 0 12px;
+  background: var(--bg);
+}
+.changelog-header h2 { margin: 0; font-size: 1.2rem; }
+.changelog-entry { padding: 16px 0; border-top: 1px solid var(--border); }
+.changelog-entry h3 { margin: 2px 0 8px; font-size: 1rem; }
+.changelog-entry ul { margin: 0; padding-left: 20px; line-height: 1.55; font-size: 0.92rem; }

@@ -1,0 +1,44 @@
+// The "What's new" entries shown in Settings, newest first.
+// Write for the people using the app: what changed for them and where to find
+// it. Technical notes belong in CHANGELOG.md.
+export const CHANGELOG = [
+  {
+    date: '2026-12-30',
+    title: 'Settings, updates and What’s new',
+    items: [
+      'There’s a new Settings tab. It shows which version you’re using and what has changed recently.',
+      'When a newer version is ready, Settings shows an “Update now” button. Your checklist and saved prices stay as they are.',
+    ],
+  },
+  {
+    date: '2026-12-30',
+    title: 'Set your own prices',
+    items: [
+      'The new Prices tab lets you save what an item really costs and how it’s sold, such as per lb, bunch or box. Saved prices fill in your checklist every week.',
+      'You can also ask Claude to change a price, for example “ground beef is $6.99 a pound now”.',
+      'The checklist now multiplies saved prices by how many you’re buying.',
+      'The Audit and Price List tabs are hidden for now. Nothing in them was deleted.',
+    ],
+  },
+  {
+    date: '2026-11-07',
+    title: 'Event checklists keep their place',
+    items: [
+      'When you edit an event’s shopping list, checked items, prices and notes now stay with the right items.',
+    ],
+  },
+  {
+    date: '2026-09-26',
+    title: 'Ingredient X-Ray for events',
+    items: [
+      'Events can now show the ingredients for each dish and whether they’re on your list. Open an event’s Shopping List and tap X-Ray.',
+    ],
+  },
+];
+
+// 'YYYY-MM-DD' as a local date. new Date('2026-12-30') would mean UTC midnight,
+// which shows as Dec 29 in New York.
+export function formatEntryDate(date) {
+  const [y, m, d] = date.split('-').map(Number);
+  return new Date(y, m - 1, d).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+}

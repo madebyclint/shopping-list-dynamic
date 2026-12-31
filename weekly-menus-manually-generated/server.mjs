@@ -73,6 +73,13 @@ app.set('trust proxy', 1);
 const { version } = JSON.parse(
   readFileSync(path.join(__dirname, 'package.json'), 'utf8'),
 );
+// The built app (npm run build). Production serves it; development serves the
+// source files directly. APP_DIST_DIR lets tests point at their own build.
+const DIST_DIR = process.env.APP_DIST_DIR
+  || (process.env.RAILWAY_ENVIRONMENT || process.env.NODE_ENV === 'production' ? path.join(__dirname, 'dist') : null);
+if (DIST_DIR && !existsSync(path.join(DIST_DIR, 'version.json'))) {
+  console.error(`⚠️  No build in ${DIST_DIR}: run "npm run build". Serving source files instead.`);
+}
 const DEPLOY_TIME = new Date().toISOString();
 const ENV = process.env.RAILWAY_ENVIRONMENT || process.env.NODE_ENV || 'local';
 
@@ -259,6 +266,17 @@ app.get('/api/meta', (_req, res) => {
   res.json({ version, deployedAt: DEPLOY_TIME, env: ENV, node: process.version });
 });
 
+// ── Live build { version, commit, builtAt } — Settings compares it with its own ─
+// Unlike deployedAt above, builtAt doesn't change when the container restarts.
+app.get('/api/version', (_req, res) => {
+  res.set('Cache-Control', 'no-cache');
+  try {
+    res.json(JSON.parse(readFileSync(path.join(DIST_DIR, 'version.json'), 'utf8')));
+  } catch {
+    res.json({ version, commit: '', builtAt: null }); // development, or no build
+  }
+});
+
 // ── DB-backed content routes ──────────────────────────────────────────────────
 // These intercept the same URLs the frontend already fetches, serving data
 // from Postgres.  If the row doesn't exist yet they fall through to the
@@ -375,6 +393,11 @@ app.get('/meals-ingredients.json', async (_req, res, next) => {
 
 // Static files (index.html, price-trends.html, etc.) — fallback for anything
 // not served from the DB above.
+// The built app comes first when there is one. File names stay the same between
+// builds, so browsers must revalidate every file rather than reuse an old one.
+if (DIST_DIR) {
+  app.use(express.static(DIST_DIR, { setHeaders: res => res.set('Cache-Control', 'no-cache') }));
+}
 app.use(express.static(__dirname));
 
 // ── GET /api/cart?week=YYYY-MM-DD ────────────────────────────────────────────
