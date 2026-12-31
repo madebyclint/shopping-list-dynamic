@@ -290,6 +290,8 @@ also needs `npx playwright install chromium`. Lives in `test/`:
   pantry tools.
 - **`checklist.browser.test.mjs`** — the Live Checklist: marks survive a reload
   and sync between two phones.
+- **`typed-text.browser.test.mjs`** — text people type is shown as text on every
+  screen. Add new fields to it.
 - **`public-files.server.test.mjs`** — the server gives out the app's files and
   nothing else, and every screen opens without a missing file.
 - **`app-version.test.mjs`** / **`app-update.browser.test.mjs`** — build

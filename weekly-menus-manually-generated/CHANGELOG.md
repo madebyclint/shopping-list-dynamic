@@ -4,6 +4,16 @@ All notable changes to this app are recorded here, one entry per version bump
 in `package.json` (shown in the app's Settings tab and at `/api/meta`). The
 plain-language version people see in the app is `lib/changelog.mjs`.
 
+## 1.0.106 — 2026-12-31
+
+### Security
+- Typed text could run as HTML on most screens. Every value now goes through
+  `esc()` before it enters an HTML string, and `renderMD()` cleans Markdown with
+  DOMPurify 3.5.3 (`lib/purify.min.js`, unmodified). Recipe source and pasted
+  links must start with `http://` or `https://`.
+- `test/typed-text.browser.test.mjs` puts hostile text in every field and opens
+  every screen.
+
 ## 1.0.105 — 2026-12-31
 
 ### Security
