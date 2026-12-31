@@ -5,7 +5,7 @@
 //
 //   node scripts/build.mjs [outDir]
 //
-// Writes: the app's files with { version, commit, builtAt } stamped into
+// Writes: the app's files with { version, requiredVersion, commit, builtAt } stamped into
 // index.html, the same values in version.json, and a service worker that
 // precaches exactly those files.
 import { createHash } from 'node:crypto';
@@ -14,6 +14,7 @@ import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFi
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { APP_FILES } from './app-files.mjs';
+import { compareVersions } from '../lib/app-version.mjs';
 
 const APP = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUT = path.resolve(process.argv[2] || path.join(APP, 'dist'));
@@ -43,8 +44,16 @@ const walk = dir => readdirSync(dir).flatMap(f => {
   return statSync(p).isDirectory() ? walk(p) : [p];
 });
 
+// Phones older than requiredVersion must update before they can continue. If it
+// were newer than this build, updating could never satisfy it.
+const { version, requiredVersion } = JSON.parse(read('package.json'));
+if (![version, requiredVersion].every(v => /^\d+\.\d+\.\d+$/.test(v)) || compareVersions(requiredVersion, version) > 0) {
+  throw new Error(`package.json: requiredVersion (${requiredVersion}) must be a version no newer than ${version}`);
+}
+
 const build = {
-  version: JSON.parse(read('package.json')).version,
+  version,
+  requiredVersion,
   commit: commitId(),
   builtAt: new Date().toISOString(),
 };

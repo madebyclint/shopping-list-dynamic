@@ -4,7 +4,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describeBuild, isNewer } from '../lib/app-version.mjs';
+import { compareVersions, describeBuild, isNewer, isRequired } from '../lib/app-version.mjs';
 import { CHANGELOG, formatEntryDate } from '../lib/changelog.mjs';
 
 const build = { version: '1.0.0', commit: 'abc1234', builtAt: new Date(2026, 11, 30, 9, 15).toISOString() };
@@ -22,6 +22,35 @@ test('build time decides what is newer, not the version number', () => {
   assert.equal(isNewer({ ...build, builtAt: null }, build), false);
   assert.equal(isNewer(null, build), false);
   assert.equal(isNewer({ ...build, builtAt: '2027-01-01T00:00:00Z' }, null), false);
+});
+
+test('an update is required only for versions older than requiredVersion', () => {
+  assert.ok(compareVersions('1.0.9', '1.0.10') < 0);
+  assert.ok(compareVersions('1.1.0', '1.0.99') > 0);
+  assert.equal(compareVersions('2.0.0', '2.0.0'), 0);
+  const on = version => ({ ...build, version });
+  assert.equal(isRequired({ requiredVersion: '1.0.10' }, on('1.0.9')), true);
+  assert.equal(isRequired({ requiredVersion: '1.0.10' }, on('1.0.10')), false);
+  assert.equal(isRequired({ requiredVersion: '1.0.10' }, on('1.0.11')), false);
+  assert.equal(isRequired({ version: '9.9.9' }, on('1.0.9')), false); // an ordinary update
+  assert.equal(isRequired(null, on('1.0.9')), false); // offline
+  assert.equal(isRequired({ requiredVersion: '1.0.10' }, null), false); // development
+});
+
+test('a build that no phone could satisfy is refused', t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'bk-build-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const f of ['index.html', 'styles.css', 'manifest.json', 'service-worker.js', 'lib', 'icons', 'scripts']) cpSync(f, path.join(dir, f), { recursive: true });
+  const buildWith = pkg => {
+    writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ version: '1.0.10', ...pkg }));
+    return spawnSync(process.execPath, ['scripts/build.mjs', path.join(dir, 'out')], { cwd: dir, encoding: 'utf8' });
+  };
+  assert.equal(buildWith({ requiredVersion: '1.0.10' }).status, 0);
+  for (const requiredVersion of ['1.0.11', 'latest', undefined]) {
+    const r = buildWith({ requiredVersion });
+    assert.notEqual(r.status, 0, String(requiredVersion));
+    assert.match(r.stderr, /requiredVersion/);
+  }
 });
 
 test('changelog entries are complete and newest first', () => {

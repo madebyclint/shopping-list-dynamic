@@ -4,6 +4,14 @@
 export const CHANGELOG = [
   {
     date: '2026-12-31',
+    title: 'Important updates now ask you to install them',
+    items: [
+      'When an update fixes something serious, a “Time to update” message appears and you’ll need to tap “Update now” to keep going. Your checklist and saved prices stay as they are.',
+      'It won’t appear while you’re offline or in the middle of typing. Other updates still wait for you in Settings.',
+    ],
+  },
+  {
+    date: '2026-12-31',
     title: 'Your checklist stays put',
     items: [
       'Tapping “+ list” in the X-Ray or on a Pantry recipe no longer clears items you’d already checked or added.',

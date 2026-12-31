@@ -23,14 +23,16 @@
     import { parseShoppingList, clNorm, xrayOnList } from './lib/shopping-list-parser.mjs';
     window.ShoppingListParser = { parseShoppingList, clNorm, xrayOnList };
   </script>
-  <!-- scripts/build.mjs replaces null with { version, commit, builtAt } -->
+  <!-- scripts/build.mjs replaces null with { version, requiredVersion, commit, builtAt } -->
   <script>window.APP_BUILD = null;</script>
   <script type="module">
     import { describeBuild, registerServiceWorker } from './lib/app-version.mjs';
     import { initSettings, openSettings } from './lib/settings.mjs';
+    import { initRequiredUpdate } from './lib/required-update.mjs';
     window.AppSettings = { open: openSettings };
     for (const id of ['app-footer', 'cl-footer']) document.getElementById(id).textContent = describeBuild();
     initSettings();
+    initRequiredUpdate();
     registerServiceWorker();
   </script>
   <link rel="stylesheet" href="styles.css" />
@@ -511,6 +513,15 @@
   </section>
 
 </main>
+
+<!-- Shown when this version is too old to keep using (lib/required-update.mjs) -->
+<dialog id="required-update" aria-labelledby="required-update-title" aria-describedby="required-update-text">
+  <h2 id="required-update-title">Time to update</h2>
+  <p id="required-update-text">This version has a problem we’ve fixed. Update to keep going. Your checklist and saved prices stay as they are.</p>
+  <p id="required-update-failed" hidden>The last try didn’t work. Check your connection and try again, or carry on and update later.</p>
+  <button class="list-btn list-btn-checklist" id="required-update-btn" type="button" autofocus>Update now</button>
+  <button class="list-btn" id="required-update-skip" type="button" hidden>Carry on for now</button>
+</dialog>
 
 <!-- Every changelog entry, full screen -->
 <dialog id="changelog-page" aria-labelledby="changelog-heading">

@@ -79,6 +79,11 @@ the files listed in `scripts/app-files.mjs` are public.
 An installed app opens from its cached build. Settings compares its build time with
 `GET /api/version` and shows **Update now** when the live build is later.
 
+For a critical fix, set `requiredVersion` in `package.json` to the version you're about to ship: the
+current `version` plus one, since the commit hook bumps it. Anyone on an older version (1.0.107 or
+later, which have the popup) must then update before they can continue. Leave it alone for ordinary
+releases.
+
 ---
 
 ## Verifying a Deploy

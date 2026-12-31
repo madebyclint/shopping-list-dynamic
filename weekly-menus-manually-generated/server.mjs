@@ -268,7 +268,7 @@ app.get('/api/meta', (_req, res) => {
   res.json({ version, deployedAt: DEPLOY_TIME, env: ENV, node: process.version });
 });
 
-// ── Live build { version, commit, builtAt } — Settings compares it with its own ─
+// ── Live build { version, requiredVersion, commit, builtAt } — Settings compares it with its own ─
 // Unlike deployedAt above, builtAt doesn't change when the container restarts.
 app.get('/api/version', (_req, res) => {
   res.set('Cache-Control', 'no-cache');

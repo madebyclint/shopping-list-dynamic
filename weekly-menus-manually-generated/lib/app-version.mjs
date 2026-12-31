@@ -16,6 +16,17 @@ export function isNewer(live, build = BUILD) {
   return !!build && Date.parse(live?.builtAt) > Date.parse(build.builtAt);
 }
 
+// Negative when a is older than b, e.g. compareVersions('1.0.9', '1.0.10') < 0.
+export function compareVersions(a, b) {
+  const [x, y] = [a, b].map(v => v.split('.').map(Number));
+  return x[0] - y[0] || x[1] - y[1] || x[2] - y[2];
+}
+
+// Whether the live build says this one is too old to keep using.
+export function isRequired(live, build = BUILD) {
+  return !!build && !!live?.requiredVersion && compareVersions(build.version, live.requiredVersion) < 0;
+}
+
 // The live build, or null when offline or unavailable.
 export async function fetchLiveBuild() {
   try {

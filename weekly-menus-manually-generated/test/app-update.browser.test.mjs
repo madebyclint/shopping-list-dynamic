@@ -3,7 +3,7 @@
 import { describe, test, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright';
@@ -97,6 +97,105 @@ describe('Settings and app updates', { skip: skipReason || noBrowser }, () => {
     await failed;
     assert.match(await page.locator('#version-text').textContent(), /^Version /);
     assert.equal(await updateButton().count(), 0);
+  });
+
+  describe('a required update', () => {
+    const popup = () => page.getByRole('dialog', { name: 'Time to update' });
+    const update = () => popup().getByRole('button', { name: 'Update now' });
+    const carryOn = () => popup().getByRole('button', { name: 'Carry on for now' });
+    const requireVersion = v => page.route('**/api/version', r => r.fulfill({ json: { version: v, requiredVersion: v, commit: '', builtAt: '2099-01-01T00:00:00Z' } }));
+    const comeBack = async () => {
+      const checked = page.waitForResponse('**/api/version');
+      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      await checked;
+    };
+
+    test('blocks the app, and Escape does not close it', async () => {
+      await open({ serviceWorkers: 'block' });
+      await requireVersion('99.0.0');
+      await page.goto(app.base);
+      await popup().waitFor();
+      for (let i = 0; i < 3; i++) await page.keyboard.press('Escape');
+      await page.waitForTimeout(100);
+      assert.equal(await popup().isVisible(), true);
+      assert.equal(await carryOn().count(), 0);
+      const box = await popup().boundingBox(), { width, height } = page.viewportSize();
+      assert.ok(Math.abs(box.x * 2 + box.width - width) < 2 && Math.abs(box.y * 2 + box.height - height) < 2, 'centred');
+      await assert.rejects(page.locator('#tabNav [data-tab="list"]').click({ timeout: 500 }));
+    });
+
+    test('appears on returning to an app left open, over the checklist', async () => {
+      await open({ serviceWorkers: 'block' });
+      await page.goto(`${app.base}/#checklist`);
+      await page.locator('#cl-body .cl-item').first().waitFor();
+      assert.equal(await popup().count(), 0);
+      await requireVersion('99.0.0');
+      await comeBack();
+      await popup().waitFor();
+      await update().click({ trial: true });
+    });
+
+    test('an ordinary update, or being offline, never shows it', async () => {
+      await open({ serviceWorkers: 'block' });
+      await page.route('**/api/version', r => r.fulfill({ json: { version: '99.0.0', requiredVersion: '1.0.0', commit: '', builtAt: '2099-01-01T00:00:00Z' } }));
+      await page.goto(app.base, { waitUntil: 'networkidle' });
+      assert.equal(await popup().count(), 0);
+      await page.unroute('**/api/version');
+      await page.route('**/api/version', r => r.abort());
+      await page.reload({ waitUntil: 'networkidle' });
+      assert.equal(await popup().count(), 0);
+    });
+
+    test('waits for half-typed text', async () => {
+      await open({ serviceWorkers: 'block' });
+      await page.goto(`${app.base}/#planning`, { waitUntil: 'networkidle' });
+      await page.fill('#plan-note-content', 'Try the new noodle place');
+      await requireVersion('99.0.0');
+      await comeBack();
+      await page.waitForTimeout(1300);
+      assert.equal(await popup().count(), 0);
+      await page.locator('#plan-note-submit').click(); // saving clears the box
+      await popup().waitFor();
+    });
+
+    test('if updating fails, it says so and lets people carry on', async () => {
+      await open({ serviceWorkers: 'block' });
+      await requireVersion('99.0.0'); // the reload still gets this build
+      await page.goto(app.base);
+      const reloaded = page.waitForEvent('load');
+      await update().click();
+      await reloaded;
+      await popup().getByText('The last try didn’t work').waitFor();
+      await carryOn().click();
+      assert.equal(await popup().count(), 0);
+      await comeBack();
+      await page.waitForTimeout(100);
+      assert.equal(await popup().count(), 0, 'does not nag again until the app is reopened');
+      await page.locator('#tabNav [data-tab="list"]').click();
+    });
+
+    test('updating from an old build runs the new one and the popup is gone', async () => {
+      // A page from before requiredVersion, as a phone would have it cached.
+      deploy();
+      const file = path.join(dist, 'index.html');
+      const html = readFileSync(file, 'utf8');
+      const old = html.replace(/(window\.APP_BUILD = \{"version":")[^"]+/, '$10.9.0');
+      assert.notEqual(old, html);
+      writeFileSync(file, old);
+      await open();
+      await page.goto(app.base);
+      await popup().waitFor();
+      await page.evaluate(async () => {
+        localStorage.setItem('bk-cart-2026-12-28', '{"v":1,"c":[0],"s":[],"x":[]}');
+        await navigator.serviceWorker.ready;
+      });
+      const b = deploy();
+      await update().click();
+      await page.waitForFunction(want => window.APP_BUILD?.builtAt === want, b.builtAt);
+      await page.waitForLoadState('networkidle');
+      assert.equal(await popup().count(), 0);
+      assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('bk-cart-2026-12-28')).c), [0]);
+    });
   });
 
   test("What's new opens, lists every entry newest first, and closes", async () => {

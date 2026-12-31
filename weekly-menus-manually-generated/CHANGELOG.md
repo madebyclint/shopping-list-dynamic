@@ -4,6 +4,14 @@ All notable changes to this app are recorded here, one entry per version bump
 in `package.json` (shown in the app's Settings tab and at `/api/meta`). The
 plain-language version people see in the app is `lib/changelog.mjs`.
 
+## 1.0.107 — 2026-12-31
+
+### Added
+- Required updates. `requiredVersion` in `package.json` is the oldest version
+  people may keep using; `/api/version` reports it, and older pages show a popup
+  they can't dismiss (`lib/required-update.mjs`). The build fails if it is newer
+  than the version being built.
+
 ## 1.0.106 — 2026-12-31
 
 ### Security
