@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseShoppingList, normUnit, clNorm, clNormMeal, clParseMeals, findItemIndex, xrayOnList, xrayFindItemIndex } from '../lib/shopping-list-parser.mjs';
+import { renameListItem, renameInText, parseShoppingList, normUnit, clNorm, clNormMeal, clParseMeals, findItemIndex, xrayOnList, xrayFindItemIndex } from '../lib/shopping-list-parser.mjs';
 
 describe('parseShoppingList — plain-caps category format (regression: blank checklist)', () => {
   // This is the exact shape that shipped 2026-09 and broke the Live
@@ -349,5 +349,23 @@ describe('Ingredient X-Ray matching (xrayOnList / xrayFindItemIndex)', () => {
 
   test('xrayFindItemIndex skips weight units so "2 lbs" doesn\'t match everything', () => {
     assert.equal(xrayFindItemIndex(items, 'Limes 2 lbs'), 3);
+  });
+});
+
+describe('renaming an item', () => {
+  const md = 'AISLES\n- Rice — Rice Bowls — 1 bag — $3.00 — $3.00\n- Rice vinegar — Satay — $3.00\n\n## Shopping List by Trip\n\n### Rice Market\n- Rice (1 bag)\n- rice\n- Brown rice\n- **Rice** *(big)*\nRice is on sale';
+  test('changes only the lines for that item, in both sections', () => {
+    assert.equal(renameListItem(md, 'Rice', 'Quinoa'),
+      'AISLES\n- Quinoa — Rice Bowls — 1 bag — $3.00 — $3.00\n- Rice vinegar — Satay — $3.00\n\n## Shopping List by Trip\n\n### Rice Market\n- Quinoa (1 bag)\n- Quinoa\n- Brown rice\n- Quinoa *(big)*\nRice is on sale');
+  });
+  test('a name shown with its amount is replaced whole, and $ or brackets are fine', () => {
+    assert.equal(renameListItem('- Beef (1 lb) — Tacos — $9', 'Beef (1 lb)', 'Turkey (2 lb)'), '- Turkey (2 lb) — Tacos — $9');
+    assert.equal(renameListItem('- Beef — Tacos', 'Beef', '$& $1'), '- $& $1 — Tacos');
+    assert.equal(renameListItem('- Beef', 'Pork', 'Ham'), '- Beef');
+  });
+  test('in other text, only the whole word changes, and longer names are kept', () => {
+    assert.equal(renameInText('Rice and Rice vinegar, rice, Ricecakes. Rice Bowls', 'Rice', 'Quinoa', ['Rice vinegar', 'Rice Bowls', 'Limes']),
+      'Quinoa and Rice vinegar, rice, Ricecakes. Rice Bowls');
+    assert.equal(renameInText('Crème (fresh)', 'Crème (fresh)', 'Yogurt'), 'Crème (fresh)'.replace('Crème (fresh)', 'Yogurt'));
   });
 });

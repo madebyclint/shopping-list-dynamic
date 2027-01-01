@@ -4,6 +4,17 @@ All notable changes to this app are recorded here, one entry per version bump
 in `package.json` (shown in the app's Settings tab and at `/api/meta`). The
 plain-language version people see in the app is `lib/changelog.mjs`.
 
+## 1.0.113 — 2026-12-31
+
+### Fixed
+- `/api/rename-list-item` replaced the text anywhere in the list and menu. It now
+  renames only that item's lines (`renameListItem()`), and in the menu only whole
+  words that aren't part of another ingredient's or a meal's name (`renameInText()`).
+- For `event:<id>` it renames the item in the event's list and X-Ray. It used to skip
+  the event and change this week's X-Ray.
+- Escape in the rename box saved the typed name. A rename that can't be saved now
+  shows a message and puts the old name back.
+
 ## 1.0.112 — 2026-12-31
 
 ### Fixed

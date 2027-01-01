@@ -2961,9 +2961,6 @@ async function clRenameItem(idx, oldName, newName) {
     _clItems[idx].name = newName;
     _clItems[idx].displayName = newName;
   }
-  // Also update _listText for xray checks
-  if (_listText) _listText = _listText.split(oldName).join(newName);
-  if (_weeklyListText) _weeklyListText = _weeklyListText.split(oldName).join(newName);
   if (!weekDate) return;
   try {
     await clSaveToDBNow(); // marks are matched by name, so send them under the old one
@@ -2972,15 +2969,16 @@ async function clRenameItem(idx, oldName, newName) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ weekDate, oldName, newName }),
     });
-    if (r.ok) {
-      const data = await r.json();
-      if (data.updated?.includes('xray') && _xrayData) {
-        // Invalidate xray cache so it re-fetches with updated names
-        _xrayData = null;
-      }
-      await clRefreshList();
-    }
-  } catch { /* best effort — local state already updated */ }
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const data = await r.json();
+    // Invalidate xray cache so it re-fetches with updated names
+    if (data.updated?.includes('xray')) _xrayData = null;
+    await clRefreshList();
+  } catch (err) {
+    console.error('rename failed:', err);
+    clShowState(); // put the old name back
+    alert(`Could not rename ${oldName}. Check your connection and try again.`);
+  }
 }
 function clToggleStoreEditor(itemEl, idx) {
   // Remove any other open store editors first
@@ -3227,7 +3225,7 @@ async function openChecklist({ weekKey, listText } = {}) {
       inp.addEventListener('blur', () => setTimeout(commit, 50));
       inp.addEventListener('keydown', ke => {
         if (ke.key === 'Enter') { ke.preventDefault(); inp.blur(); }
-        if (ke.key === 'Escape') { nameEl.textContent = oldName; if (togBtn) togBtn.disabled = false; }
+        if (ke.key === 'Escape') { inp.value = oldName; nameEl.textContent = oldName; if (togBtn) togBtn.disabled = false; }
       });
       return;
     }

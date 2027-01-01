@@ -1,6 +1,6 @@
 {
   "name": "brooklyn-kitchen",
-  "version": "1.0.112",
+  "version": "1.0.113",
   "requiredVersion": "1.0.111",
   "engines": {
     "node": ">=20"

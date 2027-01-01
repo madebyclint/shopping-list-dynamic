@@ -47,7 +47,7 @@ import { APP_FILES } from './scripts/app-files.mjs';
 // The Live Checklist's own parser — the event checklist tools use it directly so
 // their item indices always match what the client writes to cart_state.
 import { emptyChecklist, mergeChecklist, alignChecklist, itemNames } from './lib/checklist-merge.mjs';
-import { parseShoppingList, clNorm, normUnit, findItemIndex, xrayOnList, xrayFindItemIndex } from './lib/shopping-list-parser.mjs';
+import { parseShoppingList, renameListItem, renameInText, clNorm, normUnit, findItemIndex, xrayOnList, xrayFindItemIndex } from './lib/shopping-list-parser.mjs';
 
 // ── Load .env.local as fallback when env vars are missing (local dev) ─────────
 if (!process.env.DATABASE_URL && !process.env.POSTGRES_URL) {
@@ -1672,7 +1672,7 @@ async function logSpecialEventReceipt(ev, rawStore, rawAmount) {
   return rows[0];
 }
 
-async function updateSpecialEventFields(id, updates) {
+async function updateSpecialEventFields(id, updates, options) {
   const fields = [], vals = [];
   for (const [k, v] of Object.entries(updates)) {
     if (EVENT_FIELDS.includes(k)) { fields.push(`${k} = $${fields.length + 1}`); vals.push(k === 'xray' ? eventXrayParam(v) : v); }
@@ -1687,7 +1687,7 @@ async function updateSpecialEventFields(id, updates) {
     const saved = await db.query(
       `UPDATE special_events SET ${fields.join(', ')} WHERE id = $${vals.length} RETURNING *`, vals,
     );
-    if (old) await moveChecks(db, key, old.shopping_list_md, saved.rows[0].shopping_list_md);
+    if (old) await moveChecks(db, key, old.shopping_list_md, saved.rows[0].shopping_list_md, options);
     return saved.rows;
   });
   if (newList && rows[0]) await announceList(key);
@@ -2755,7 +2755,21 @@ app.post('/api/reorder-meals', async (req, res) => {
   }
 });
 
-// ── PATCH /api/rename-list-item — rename an item in shopping list, xray, and menu ──
+// Renames an item in an X-Ray's ingredient lists. Returns whether it was there.
+function renameInXray(xray, oldName, newName) {
+  let changed = false;
+  for (const meal of xray?.meals || []) {
+    for (const field of ['buy_these', 'pantry']) {
+      if (!Array.isArray(meal[field]) || !meal[field].includes(oldName)) continue;
+      meal[field] = meal[field].map(item => (item === oldName ? newName : item));
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+// ── PATCH /api/rename-list-item — rename one item in the shopping list, X-Ray and menu ──
+// body: { weekDate, oldName, newName }. weekDate is a week, or `event:<id>`.
 app.patch('/api/rename-list-item', async (req, res) => {
   const { weekDate, oldName, newName } = req.body || {};
   if (!weekDate || !oldName || !newName) {
@@ -2765,49 +2779,57 @@ app.patch('/api/rename-list-item', async (req, res) => {
 
   const updated = [];
   try {
+    const event = /^event:(\d{1,9})$/.exec(weekDate);
+    if (event) {
+      const { rows } = await pool.query('SELECT shopping_list_md, xray FROM special_events WHERE id = $1', [event[1]]);
+      if (!rows[0]) return res.status(404).json({ error: 'not_found' });
+      const { shopping_list_md: md, xray } = rows[0];
+      const changes = {};
+      const newMd = md && renameListItem(md, oldName, newName);
+      if (newMd !== md) { changes.shopping_list_md = newMd; updated.push('shopping_list'); }
+      if (renameInXray(xray, oldName, newName)) { changes.xray = xray; updated.push('xray'); }
+      if (updated.length) await updateSpecialEventFields(event[1], changes, { renaming: true });
+      return res.json({ updated });
+    }
+
     // 1. Update shopping list markdown
+    let listMd = '';
     await saveWeekList(weekDate, md => {
       if (md == null) return null;
-      const newMd = md.split(oldName).join(newName);
-      if (newMd !== md) updated.push('shopping_list');
-      return newMd;
+      listMd = renameListItem(md, oldName, newName);
+      if (listMd !== md) updated.push('shopping_list');
+      return listMd;
     }, { renaming: true });
 
-    // 2. Update meals-ingredients (X-Ray) — exact string replace in buy_these / pantry arrays
+    // 2. Update meals-ingredients (X-Ray)
     const mi = await pool.query(
       "SELECT content FROM documents WHERE key = 'meals-ingredients'",
     );
-    if (mi.rows.length) {
-      try {
-        const data = JSON.parse(mi.rows[0].content);
-        let changed = false;
-        (data.meals || []).forEach(meal => {
-          ['buy_these', 'pantry'].forEach(field => {
-            if (Array.isArray(meal[field])) {
-              meal[field] = meal[field].map(item => {
-                if (item === oldName) { changed = true; return newName; }
-                return item;
-              });
-            }
-          });
-        });
-        if (changed) {
-          await pool.query(
-            "UPDATE documents SET content = $1 WHERE key = 'meals-ingredients'",
-            [JSON.stringify(data)],
-          );
-          updated.push('xray');
-        }
-      } catch { /* malformed JSON — skip */ }
+    let xray = null;
+    try { xray = JSON.parse(mi.rows[0]?.content ?? 'null'); } catch { /* malformed JSON — skip */ }
+    if (renameInXray(xray, oldName, newName)) {
+      await pool.query(
+        "UPDATE documents SET content = $1 WHERE key = 'meals-ingredients'",
+        [JSON.stringify(xray)],
+      );
+      updated.push('xray');
     }
 
-    // 3. Update menu markdown (narrative text — best-effort exact replace)
+    // 3. Update the menu, but not other ingredients or meals whose names contain this
+    // one. Meal names must match the week's meal cards.
     const mn = await pool.query(
       'SELECT content_md FROM weekly_menus WHERE week_date = $1', [weekDate],
     );
     if (mn.rows.length) {
-      const newMd = mn.rows[0].content_md.split(oldName).join(newName);
-      if (newMd !== mn.rows[0].content_md) {
+      const before = mn.rows[0].content_md;
+      const meals = [...mealsInMenu(before).map(m => m.title), ...(xray?.meals || []).map(m => m.name)];
+      const keep = [
+        ...meals,
+        ...parseShoppingList(listMd).items.map(i => i.displayName),
+        ...(xray?.meals || []).flatMap(m => [...(m.buy_these || []), ...(m.pantry || [])]),
+      ].filter(n => n && n !== newName);
+      const newMd = meals.includes(oldName) ? before : renameInText(before, oldName, newName, keep);
+      if (newMd !== before) {
         await pool.query(
           'UPDATE weekly_menus SET content_md = $1 WHERE week_date = $2',
           [newMd, weekDate],

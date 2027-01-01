@@ -345,6 +345,34 @@ describe('Live Checklist in the browser', { skip: skipReason || noBrowser }, () 
     });
   });
 
+  test('renaming with the pencil: Enter saves, Escape does not, and a failure says so', async () => {
+    const page = await phone();
+    const edit = async (name, text, key) => {
+      await item(page, name).locator('.cl-edit-btn').click();
+      await page.fill('.cl-name-edit-input', text);
+      await page.press('.cl-name-edit-input', key);
+    };
+    const sent = [];
+    page.on('request', r => { if (r.url().endsWith('/api/rename-list-item')) sent.push(r.postDataJSON().newName); });
+    await edit('Limes', 'Lemons', 'Escape');
+    await page.waitForTimeout(300); // longer than the delay before saving
+    assert.deepEqual([sent, await item(page, 'Limes').count()], [[], 1]);
+    await page.route('**/api/rename-list-item', r => r.abort());
+    const dialog = page.waitForEvent('dialog');
+    await edit('Limes', 'Lemons', 'Enter');
+    const d = await dialog;
+    assert.match(d.message(), /Could not rename Limes/);
+    await d.accept();
+    await item(page, 'Limes').waitFor();
+    await page.unroute('**/api/rename-list-item');
+    const done = page.waitForResponse('**/api/rename-list-item');
+    await edit('Limes', 'Lemons', 'Enter');
+    await done;
+    await reopen(page);
+    assert.equal(await item(page, 'Lemons').count(), 1);
+    await app.pool.query('UPDATE shopping_lists SET content_md = $1 WHERE week_date = $2', [LIST, WEEK]);
+  });
+
   test('opens on a slow connection, before the rest of the code has loaded', async () => {
     const context = await browser.newContext({ serviceWorkers: 'block' });
     const page = await context.newPage();

@@ -228,12 +228,24 @@ describe('weeks', { skip: skipReason }, () => {
       assert.deepEqual((await req('GET', '/meals-ingredients.json')).body.meals[0].pantry, ['Mirin']);
     });
 
-    test('renaming "Rice" leaves "Rice vinegar" alone', { todo: 'rename replaces the text anywhere it appears' }, async () => {
+    test('renaming "Rice" leaves "Rice vinegar" alone', async () => {
       const w = await load();
       await req('PATCH', '/api/rename-list-item', { weekDate: w.weekDate, oldName: 'Rice', newName: 'Quinoa' });
       const md = await list(w.weekDate);
       assert.match(md, /- Quinoa — Tacos/);
       assert.match(md, /- Rice vinegar — Satay/);
+      assert.match(await menu(w.weekDate), /Quinoa and Rice vinegar/);
+      const [meal] = (await req('GET', '/meals-ingredients.json')).body.meals;
+      assert.deepEqual([meal.buy_these, meal.pantry], [['Quinoa'], ['Rice vinegar']]);
+    });
+
+    test('renaming an item that is also in a meal name leaves the meal alone', async () => {
+      const w = JAN();
+      w.shoppingListMd += '\n- Tacos — Tacos — $1.00';
+      await load(w);
+      await req('PATCH', '/api/rename-list-item', { weekDate: w.weekDate, oldName: 'Tacos', newName: 'Taco shells' });
+      assert.match(await list(w.weekDate), /- Taco shells — Tacos/);
+      assert.ok((await menu(w.weekDate)).includes('**Tacos** *('));
     });
 
     test('an item can be moved to another store, new or existing', async () => {

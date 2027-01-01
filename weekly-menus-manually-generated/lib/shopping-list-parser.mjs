@@ -106,6 +106,31 @@ export function findItemIndex(items, name) {
   return bestIdx;
 }
 
+// Rename one item on a shopping list, on every line that is for that item (it can
+// be in both the detailed and the by-trip section). Amounts, meals and other items
+// whose names contain it stay as they are.
+export function renameListItem(md, oldName, newName) {
+  const target = clNorm(oldName);
+  return md.split('\n').map(line => {
+    const [, bullet, text] = line.match(/^(\s*[-*]\s+)(.*)$/) || [];
+    if (!bullet) return line;
+    // The name ends at the amount in brackets or the dash before the meal.
+    const ends = rest => /^\s*($|\*?\(|—)/.test(rest);
+    if (text.startsWith(oldName) && ends(text.slice(oldName.length))) return bullet + newName + text.slice(oldName.length);
+    const name = text.match(/^.*?(?=\s*(?:$|\*?\(|—))/)[0];
+    return target && clNorm(name) === target ? bullet + newName + text.slice(name.length) : line;
+  }).join('\n');
+}
+
+// Rename an item where it is mentioned in other text, as a whole word with the same
+// capitals. `keep` lists longer names that may contain it and must not change.
+export function renameInText(text, oldName, newName, keep = []) {
+  const escape = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const longer = keep.filter(k => k && k.length > oldName.length && k.toLowerCase().includes(oldName.toLowerCase()));
+  const any = [...longer.sort((a, b) => b.length - a.length), oldName].map(escape).join('|');
+  return text.replace(new RegExp(`(?<![\\p{L}\\p{N}])(?:${any})(?![\\p{L}\\p{N}])`, 'giu'), m => (m === oldName ? newName : m));
+}
+
 const UNIT_ALIASES = {
   ea: 'each', ct: 'each', count: 'each', piece: 'each', pc: 'each',
   pound: 'lb', ounce: 'oz', pkg: 'pack', package: 'pack', pk: 'pack',

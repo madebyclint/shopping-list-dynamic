@@ -237,6 +237,20 @@ describe('connector', { skip: skipReason }, () => {
       assert.deepEqual([s.c, s.notes, s.x.map(x => x.n)], [[1], { 1: 'red' }, ['Ice']]);
     });
 
+    test('renaming an event item changes the event, not this week', async () => {
+      const week = async () => (await app.pool.query('SELECT content_md FROM shopping_lists WHERE week_date = $1', [WEEK])).rows[0].content_md;
+      const before = [await week(), (await req('GET', '/meals-ingredients.json')).body];
+      await call('update_event', { eventId: id, updates: { xray: { meals: [{ name: 'Ragu', buy_these: ['Grapes'], pantry: [] }] } } });
+      const rename = (oldName, newName) => req('PATCH', '/api/rename-list-item', { weekDate: `event:${id}`, oldName, newName });
+      assert.deepEqual((await rename('Grapes', 'Red grapes')).body.updated, ['shopping_list', 'xray']);
+      const ev = (await req('GET', `/api/special-events/${id}`)).body;
+      assert.match(JSON.stringify(ev), /- Red grapes —.*"Red grapes"/);
+      const s = await cart(`event:${id}`);
+      assert.deepEqual([s.c, s.notes], [[1], { 1: 'red' }]);
+      assert.deepEqual([await week(), (await req('GET', '/meals-ingredients.json')).body], before);
+      assert.equal((await req('PATCH', '/api/rename-list-item', { weekDate: 'event:99999', oldName: 'a', newName: 'b' })).status, 404);
+    });
+
     test('an event never touches the weekly checklist', async () => {
       const before = await cart(WEEK);
       await call('update_event_checklist_item', { eventId: id, name: 'Limes', action: 'skip' });

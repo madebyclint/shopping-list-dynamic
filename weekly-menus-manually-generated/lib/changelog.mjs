@@ -4,6 +4,15 @@
 export const CHANGELOG = [
   {
     date: '2026-12-31',
+    title: 'Renaming changes only the item you picked',
+    items: [
+      'Renaming an item in the Live Checklist no longer changes other items or meals with the same word in their name. Renaming “Rice” used to change “Rice vinegar” too.',
+      'Renaming now works in event checklists. Before, the new name wasn’t saved.',
+      'Pressing Escape while renaming cancels it, and you’ll see a message if a new name can’t be saved.',
+    ],
+  },
+  {
+    date: '2026-12-31',
     title: 'Checks stay with their items',
     items: [
       'When this week’s shopping list changes after you’ve started checking things off, your checks, notes, quantities and prices now stay with the right items. Before, they could end up on a different item. This covers changes made by Claude, moving an item to another store, and importing the same week again.',
