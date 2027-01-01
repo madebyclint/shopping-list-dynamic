@@ -46,6 +46,7 @@ import * as z from 'zod/v4';
 import { APP_FILES } from './scripts/app-files.mjs';
 // The Live Checklist's own parser — the event checklist tools use it directly so
 // their item indices always match what the client writes to cart_state.
+import { emptyChecklist, mergeChecklist } from './lib/checklist-merge.mjs';
 import { parseShoppingList, clNorm, normUnit, findItemIndex, xrayOnList, xrayFindItemIndex } from './lib/shopping-list-parser.mjs';
 
 // ── Load .env.local as fallback when env vars are missing (local dev) ─────────
@@ -246,10 +247,11 @@ app.get('/api/db-status', async (_req, res) => {
 // ── In-memory SSE clients  weekKey → Set<Response> ────────────────────────────
 const sseClients = new Map();
 
-function broadcast(weekKey, state, reqId) {
+// `rev` grows with every save, so a page can ignore updates older than what it has.
+function broadcast(weekKey, state, reqId, rev) {
   const clients = sseClients.get(weekKey);
   if (!clients || clients.size === 0) return;
-  const payload = `data: ${JSON.stringify({ state, reqId: reqId || null })}\n\n`;
+  const payload = `data: ${JSON.stringify({ state, reqId: reqId || null, rev })}\n\n`;
   for (const res of clients) {
     try { res.write(payload); } catch { /* client disconnected */ }
   }
@@ -414,29 +416,54 @@ if (HAS_BUILD) {
 }
 
 // ── GET /api/cart?week=YYYY-MM-DD ────────────────────────────────────────────
-// readCartState/writeCartState — shared by the /api/cart routes below and the
-// MCP cart tools (add_shopping_item, update_shopping_item, get_this_week).
+// readCart/updateCart/mergeCart — shared by the /api/cart routes below, events
+// and the MCP checklist tools.
+const CART_COLUMNS = 'state, (EXTRACT(EPOCH FROM updated_at) * 1000000)::bigint AS rev';
+
+async function readCart(weekKey, db = pool) {
+  const { rows } = await db.query(`SELECT ${CART_COLUMNS} FROM cart_state WHERE week_key = $1`, [weekKey]);
+  return { state: rows[0]?.state ?? null, rev: Number(rows[0]?.rev ?? 0) };
+}
+
 async function readCartState(weekKey) {
-  const { rows } = await pool.query(
-    'SELECT state FROM cart_state WHERE week_key = $1', [weekKey],
-  );
-  return rows[0]?.state ?? null;
+  return (await readCart(weekKey)).state;
 }
 
-async function writeCartState(weekKey, state, reqId) {
-  await pool.query(
-    `INSERT INTO cart_state (week_key, state, updated_at)
-     VALUES ($1, $2, NOW())
-     ON CONFLICT (week_key)
-     DO UPDATE SET state = EXCLUDED.state, updated_at = NOW()`,
-    [weekKey, JSON.stringify(state)],
-  );
+// Until the transaction ends, other saves to this checklist wait their turn.
+async function lockCart(db, weekKey) {
+  await db.query("SELECT pg_advisory_xact_lock(hashtext('cart:' || $1))", [weekKey]);
+}
+
+// Saves change(current state) and returns the saved { state, rev }. `change` gets
+// null if there is no checklist yet, and returns null to leave it as it is.
+async function updateCart(weekKey, change, reqId) {
+  let changed = false;
+  const saved = await inTransaction(async db => {
+    await lockCart(db, weekKey);
+    const current = await readCart(weekKey, db);
+    const next = change(current.state);
+    if (!next) return current;
+    changed = true;
+    // clock_timestamp(), not NOW(): NOW() is when this save started waiting.
+    const { rows } = await db.query(
+      `INSERT INTO cart_state (week_key, state, updated_at)
+       VALUES ($1, $2, clock_timestamp())
+       ON CONFLICT (week_key)
+       DO UPDATE SET state = EXCLUDED.state, updated_at = EXCLUDED.updated_at
+       RETURNING ${CART_COLUMNS}`,
+      [weekKey, JSON.stringify(next)],
+    );
+    return { state: rows[0].state, rev: Number(rows[0].rev) };
+  });
   // Push to all connected clients for this week (real-time sync)
-  broadcast(weekKey, state, reqId || null);
+  if (changed) broadcast(weekKey, saved.state, reqId || null, saved.rev);
+  return saved;
 }
 
-function emptyCartState() {
-  return { v: 1, c: [], s: [], x: [], prices: {}, qtys: {}, notes: {} };
+// Saves only what changed between `base` (what the caller read) and `state`, so
+// anything saved by someone else in the meantime is kept.
+function mergeCart(weekKey, base, state, reqId) {
+  return updateCart(weekKey, current => mergeChecklist(base || emptyChecklist(), state, current || emptyChecklist()), reqId);
 }
 
 const normItemName = s => String(s || '').toLowerCase().trim();
@@ -453,7 +480,7 @@ function findExtraIndex(state, name) {
 async function findLikelyDuplicate(weekKey, name, listMd) {
   const target = normItemName(name);
   if (!target) return null;
-  const state = (await readCartState(weekKey)) || emptyCartState();
+  const state = (await readCartState(weekKey)) || emptyChecklist();
   const extraIdx = findExtraIndex(state, name);
   if (extraIdx !== -1) return { where: 'extras', item: state.x[extraIdx] };
   if (listMd && listMd.toLowerCase().includes(target)) return { where: 'shopping_list', item: null };
@@ -519,14 +546,17 @@ function moveItemToStore(md, itemName, targetStore) {
 app.get('/api/cart', async (req, res) => {
   try {
     const weekKey = String(req.query.week || 'current').slice(0, 50);
-    res.json(await readCartState(weekKey));
+    const { state, rev } = await readCart(weekKey);
+    res.set('X-Checklist-Rev', String(rev)).json(state);
   } catch (err) {
     console.error('GET /api/cart:', err.message);
     res.status(500).json({ error: 'db_error' });
   }
 });
 
-// ── POST /api/cart  body: { week, state } ─────────────────────────────────────
+// ── POST /api/cart  body: { week, state, base } ───────────────────────────────
+// `base` is the saved checklist the page started from. Versions before 1.0.111
+// don't send it, and replace the whole checklist.
 app.post('/api/cart', async (req, res) => {
   try {
     const weekKey = String(req.body.week || 'current').slice(0, 50);
@@ -536,8 +566,12 @@ app.post('/api/cart', async (req, res) => {
       return res.status(400).json({ error: 'invalid_state' });
     }
 
-    await writeCartState(weekKey, state, String(req.body.reqId || '').slice(0, 64) || null);
-    res.json({ ok: true });
+    const reqId = String(req.body.reqId || '').slice(0, 64) || null;
+    const { base } = req.body;
+    const saved = base && typeof base === 'object' && !Array.isArray(base)
+      ? await mergeCart(weekKey, base, state, reqId)
+      : await updateCart(weekKey, () => state, reqId);
+    res.json({ ok: true, ...saved });
   } catch (err) {
     console.error('POST /api/cart:', err.message);
     res.status(500).json({ error: 'db_error' });
@@ -1609,9 +1643,7 @@ async function updateSpecialEventFields(id, updates) {
   );
   if (remapFrom !== null && rows[0] && remapFrom !== (rows[0].shopping_list_md || '')) {
     const key = `event:${id}`;
-    const state = await readCartState(key);
-    const remapped = state && remapEventCartState(state, remapFrom, rows[0].shopping_list_md || '');
-    if (remapped) await writeCartState(key, remapped);
+    await updateCart(key, state => state && remapEventCartState(state, remapFrom, rows[0].shopping_list_md || ''));
   }
   return rows[0];
 }
@@ -1699,7 +1731,8 @@ async function moveEventXrayItem(ev, mealIdx, item, direction) {
   );
 
   const key = `event:${ev.id}`;
-  const state = (await readCartState(key)) || emptyCartState();
+  const base = await readCartState(key);
+  const state = structuredClone(base) || emptyChecklist();
   state.c = state.c || []; state.s = state.s || []; state.x = state.x || [];
   const items = ev.shopping_list_md ? parseShoppingList(ev.shopping_list_md).items : [];
   const idx = xrayFindItemIndex(items, item);
@@ -1713,8 +1746,8 @@ async function moveEventXrayItem(ev, mealIdx, item, direction) {
   } else if (direction === 'toList') {
     state.x.push({ n: item, p: null, st: '' });
   }
-  await writeCartState(key, state);
-  return { event: rows[0], state };
+  const saved = await mergeCart(key, base, state);
+  return { event: rows[0], state: saved.state };
 }
 
 // PATCH /api/special-events/:id/xray-move — body: { mealIdx, item, direction }
@@ -1744,12 +1777,12 @@ app.post('/api/special-events/:id/checklist-item', async (req, res) => {
     const { rows } = await pool.query('SELECT id FROM special_events WHERE id = $1', [parseInt(req.params.id, 10)]);
     if (!rows[0]) return res.status(404).json({ error: 'not_found' });
     const key = `event:${rows[0].id}`;
-    const state = (await readCartState(key)) || emptyCartState();
-    state.x = state.x || [];
-    if (findExtraIndex(state, name) === -1) {
-      state.x.push({ n: name, p: null, st: '' });
-      await writeCartState(key, state);
-    }
+    const { state } = await updateCart(key, current => {
+      const next = current || emptyChecklist();
+      if (findExtraIndex(next, name) !== -1) return null;
+      next.x = [...(next.x || []), { n: name, p: null, st: '' }];
+      return next;
+    });
     res.json({ state });
   } catch (err) {
     console.error('POST /api/special-events/:id/checklist-item:', err.message);
@@ -2279,6 +2312,8 @@ app.post('/api/move-menu-week', async (req, res) => {
       }
 
       // Move cart_state (if exists)
+      await lockCart(client, fromDate);
+      await lockCart(client, toDate);
       const { rows: cartRow } = await client.query(
         'SELECT state FROM cart_state WHERE week_key = $1', [fromDate],
       );
@@ -3358,10 +3393,11 @@ function buildMcpServer() {
         });
       }
     }
-    const state = (await readCartState(weekKey)) || emptyCartState();
+    const base = await readCartState(weekKey);
+    const state = structuredClone(base) || emptyChecklist();
     state.x = state.x || [];
     state.x.push({ n: name, p: price ?? null, st: '', qty: qty || 1 });
-    await writeCartState(weekKey, state);
+    await mergeCart(weekKey, base, state);
     return toolJson({ added: true, name, qty: qty || 1, price: price ?? null });
   });
 
@@ -3375,7 +3411,8 @@ function buildMcpServer() {
     },
   }, async ({ name, action, qty, price }) => {
     const weekKey = await getCurrentWeekKey();
-    const state = await readCartState(weekKey);
+    const base = await readCartState(weekKey);
+    const state = structuredClone(base);
     const idx = state ? findExtraIndex(state, name) : -1;
     if (idx === -1) {
       return toolJson({
@@ -3389,7 +3426,7 @@ function buildMcpServer() {
     else if (action === 'unmark') state.x[idx].st = '';
     if (qty != null) state.x[idx].qty = qty;
     if (price != null) state.x[idx].p = price;
-    await writeCartState(weekKey, state);
+    await mergeCart(weekKey, base, state);
     return toolJson({ updated: true, item: state.x[idx] });
   });
 
@@ -3415,7 +3452,8 @@ function buildMcpServer() {
       });
     }
     const item = items[idx];
-    const state = (await readCartState(weekKey)) || emptyCartState();
+    const base = await readCartState(weekKey);
+    const state = structuredClone(base) || emptyChecklist();
     state.c = state.c || []; state.s = state.s || [];
     state.qtys = state.qtys || {}; state.prices = state.prices || {};
 
@@ -3428,7 +3466,7 @@ function buildMcpServer() {
     if (qty != null) state.qtys[String(idx)] = qty;
     if (price != null) state.prices[String(idx)] = price;
 
-    await writeCartState(weekKey, state);
+    await mergeCart(weekKey, base, state);
     return toolJson({
       updated: true,
       name: item.displayName,
@@ -3936,10 +3974,10 @@ function buildMcpServer() {
     const { event, error } = await findSpecialEvent(ref);
     if (error) return { error };
     const items = event.shopping_list_md ? parseShoppingList(event.shopping_list_md).items : [];
-    const state = (await readCartState(eventCartKey(event))) || emptyCartState();
+    const state = (await readCartState(eventCartKey(event))) || emptyChecklist();
     for (const k of ['c', 's', 'x']) state[k] = state[k] || [];
     for (const k of ['qtys', 'prices', 'notes']) state[k] = state[k] || {};
-    return { event, items, state };
+    return { event, items, state, base: structuredClone(state) };
   }
 
   // Ad-hoc items match by exact name first (they're what the user typed), then
@@ -3997,7 +4035,7 @@ function buildMcpServer() {
       force: z.boolean().optional().describe('Add even if it looks like a duplicate'),
     },
   }, async ({ name, qty, price, note, force, ...ref }) => {
-    const { event, items, state, error } = await loadEventChecklist(ref);
+    const { event, items, state, base, error } = await loadEventChecklist(ref);
     if (error) return toolError(error);
     if (!force) {
       if (findExtraIndex(state, name) !== -1) {
@@ -4017,7 +4055,7 @@ function buildMcpServer() {
     }
     if (note?.trim()) item.note = note.trim();
     state.x.push(item);
-    await writeCartState(eventCartKey(event), state);
+    await mergeCart(eventCartKey(event), base, state);
     return toolJson({ added: true, eventName: event.name, name: item.n, qty: q, price: item.p });
   });
 
@@ -4032,7 +4070,7 @@ function buildMcpServer() {
       note: z.string().optional().describe('Note shown on the item; pass an empty string to clear it'),
     },
   }, async ({ name, action, qty, price, note, ...ref }) => {
-    const { event, items, state, error } = await loadEventChecklist(ref);
+    const { event, items, state, base, error } = await loadEventChecklist(ref);
     if (error) return toolError(error);
     const loc = locateChecklistItem(items, state, name);
     if (!loc) {
@@ -4060,7 +4098,7 @@ function buildMcpServer() {
         it.unitP = parseFloat((price / (it.qty || 1)).toFixed(4));
       }
       if (note != null) { if (note.trim()) it.note = note.trim(); else delete it.note; }
-      await writeCartState(eventCartKey(event), state);
+      await mergeCart(eventCartKey(event), base, state);
       return toolJson({ updated: true, kind: 'adhoc', name: it.n, qty: it.qty ?? 1, price: it.p, note: it.note, status: extraStatus(it.st) });
     }
 
@@ -4075,7 +4113,7 @@ function buildMcpServer() {
     if (qty != null) state.qtys[key] = qty;
     if (price != null) state.prices[key] = price;
     if (note != null) { if (note.trim()) state.notes[key] = note.trim(); else delete state.notes[key]; }
-    await writeCartState(eventCartKey(event), state);
+    await mergeCart(eventCartKey(event), base, state);
     return toolJson({
       updated: true, kind: 'planned', name: items[i].displayName, store: items[i].store,
       qty: state.qtys[key], price: state.prices[key], note: state.notes[key], status: statusOf(state, i),
@@ -4089,7 +4127,7 @@ function buildMcpServer() {
       name: z.string().min(1).describe('Exact name of the ad-hoc item'),
     },
   }, async ({ name, ...ref }) => {
-    const { event, items, state, error } = await loadEventChecklist(ref);
+    const { event, items, state, base, error } = await loadEventChecklist(ref);
     if (error) return toolError(error);
     const idx = findExtraIndex(state, name);
     if (idx === -1) {
@@ -4103,7 +4141,7 @@ function buildMcpServer() {
       });
     }
     const [removed] = state.x.splice(idx, 1);
-    await writeCartState(eventCartKey(event), state);
+    await mergeCart(eventCartKey(event), base, state);
     return toolJson({ removed: true, eventName: event.name, name: removed.n });
   });
 

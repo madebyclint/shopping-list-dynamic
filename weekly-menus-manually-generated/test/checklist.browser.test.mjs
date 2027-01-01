@@ -91,9 +91,11 @@ describe('Live Checklist in the browser', { skip: skipReason || noBrowser }, () 
   test('an added item can be checked off and removed', async () => {
     const page = await phone();
     await page.fill('#cl-custom-name', 'Paper towels');
+    const added = saved(page);
     await page.click('#cl-add-btn');
     await toggle(page, 'Paper towels');
     await becomes(page, 'Paper towels', 'checked');
+    await added;
     const save = saved(page);
     await item(page, 'Paper towels').locator('[data-del]').click();
     await save;
@@ -120,7 +122,7 @@ describe('Live Checklist in the browser', { skip: skipReason || noBrowser }, () 
     assert.equal(await state(page, 'Grapes'), 'checked');
   });
 
-  test('an uncheck made while saving fails is still there after a reload', { todo: 'the copy with more marks wins, not the newest' }, async () => {
+  test('an uncheck made while saving fails is still there after a reload', async () => {
     const page = await phone();
     const save = saved(page);
     await toggle(page, 'Grapes');
@@ -134,16 +136,145 @@ describe('Live Checklist in the browser', { skip: skipReason || noBrowser }, () 
     assert.equal(await state(page, 'Grapes'), 'unchecked');
   });
 
-  test('two phones checking different items at once keep both', { todo: 'each save replaces the whole checklist' }, async () => {
+  // Holds a phone's saves until the returned function is called.
+  const holdSaves = async page => {
+    const held = [];
+    let open = false;
+    await page.route('**/api/cart', r => (open ? r.continue() : held.push(r)));
+    return () => { open = true; held.splice(0).forEach(r => r.continue()); };
+  };
+  const settled = page => page.waitForFunction(() => !_clSaveTimer && !_clSending && window.ChecklistMerge.sameChecklist(_clBase, _clState));
+
+  test('two phones changing different items at once keep both', async () => {
+    const a = await phone(), b = await phone();
+    const go = [await holdSaves(a), await holdSaves(b)];
+    const sent = [a, b].map(p => p.waitForRequest(r => r.url().endsWith('/api/cart')));
+    await toggle(a, 'Grapes');
+    await toggle(b, 'Limes');
+    await b.fill('#cl-custom-name', 'Paper towels');
+    await b.click('#cl-add-btn');
+    await Promise.all(sent); // both are on their way, and neither knows of the other
+    go.forEach(f => f());
+    for (const p of [a, b]) {
+      await becomes(p, 'Grapes', 'checked');
+      await becomes(p, 'Limes', 'checked');
+      await item(p, 'Paper towels').waitFor();
+      await settled(p);
+    }
+    const s = await cart();
+    assert.deepEqual([s.c.sort(), s.x.map(x => x.n)], [[0, 2], ['Paper towels']]);
+  });
+
+  test('a change from another phone arriving before this one has saved keeps both', async () => {
+    const a = await phone(), b = await phone();
+    await toggle(a, 'Grapes');
+    await settled(a);
+    await becomes(b, 'Grapes', 'checked');
+    const go = await holdSaves(a);
+    await toggle(a, 'Limes');
+    await toggle(b, 'Grapes');
+    await becomes(a, 'Grapes', 'unchecked');
+    assert.equal(await state(a, 'Limes'), 'checked');
+    go();
+    await becomes(b, 'Limes', 'checked');
+    await settled(a);
+    assert.deepEqual((await cart()).c, [2]);
+  });
+
+  test('undoing a tap while it is being saved stays undone', async () => {
     const page = await phone();
-    // The other phone's save lands before this phone's tap has been sent.
-    await page.evaluate(async week => {
-      document.querySelector('.cl-item-toggle[data-idx="0"]').click();
-      await fetch('/api/cart', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ week, state: { v: 1, c: [1], s: [], x: [] }, reqId: 'other-phone' }) });
-    }, WEEK);
-    await page.waitForTimeout(1_000); // longer than the save delay
-    assert.deepEqual((await cart()).c.sort(), [0, 1]);
+    const go = await holdSaves(page);
+    const sent = page.waitForRequest(r => r.url().endsWith('/api/cart'));
+    await toggle(page, 'Grapes');
+    await sent;
+    await toggle(page, 'Grapes');
+    go();
+    await settled(page);
+    assert.equal(await state(page, 'Grapes'), 'unchecked');
+    assert.deepEqual((await cart()).c, []);
+  });
+
+  test('changes made offline are saved on reconnecting, beside the other phone’s', async () => {
+    const a = await phone(), b = await phone();
+    await toggle(a, 'Grapes');
+    await settled(a);
+    await becomes(b, 'Grapes', 'checked');
+    await a.route('**/api/cart**', r => r.abort());
+    await a.evaluate(() => _sseSource.close());
+    const failed = a.waitForEvent('requestfailed', r => r.url().endsWith('/api/cart'));
+    await toggle(a, 'Grapes');
+    await failed;
+    await toggle(b, 'Limes');
+    await settled(b);
+    await a.unroute('**/api/cart**');
+    await a.evaluate(() => clConnectSSE(_clWeekKey));
+    await becomes(a, 'Limes', 'checked');
+    await becomes(b, 'Grapes', 'unchecked');
+    await settled(a);
+    assert.deepEqual((await cart()).c, [2]);
+  });
+
+  test('a phone that could not load the checklist does not wipe it', async () => {
+    await req('POST', '/api/cart', { week: WEEK, state: { v: 1, c: [1], s: [], x: [{ n: 'Ice', p: 2, st: '' }], prices: {}, qtys: {}, notes: { 1: 'big' } } });
+    const page = await phone('#list');
+    await page.route('**/api/cart**', r => r.abort());
+    await page.evaluate(() => openChecklist());
+    await item(page, 'Grapes').waitFor();
+    await page.unroute('**/api/cart**');
+    await toggle(page, 'Grapes');
+    await settled(page);
+    const s = await cart();
+    assert.deepEqual([s.c.sort(), s.x.map(x => x.n), s.notes], [[0, 1], ['Ice'], { 1: 'big' }]);
+  });
+
+  test('two phones ticking off event prep at once keep both', async () => {
+    const ev = { id: 77, prep_md: '## Friday\n- [ ] Chill the wine\n- [ ] Bake the bread\n- [ ] Set the table' };
+    const key = `event:${ev.id}:prep`;
+    const prep = async () => (await req('GET', `/api/cart?week=${encodeURIComponent(key)}`)).body;
+    const pages = [await phone('#list'), await phone('#list')];
+    for (const p of pages) {
+      await p.evaluate(async ev => { _evCurrentId = ev.id; await renderEvPrep(ev); }, ev);
+    }
+    const tap = async (p, i) => {
+      const save = saved(p);
+      await p.evaluate(n => document.querySelector(`#ev-prep-${n}`).click(), i);
+      await save;
+    };
+    await Promise.all([tap(pages[0], 0), tap(pages[1], 2)]);
+    assert.deepEqual((await prep()).c.sort(), ['0', '2']);
+    await tap(pages[0], 0);
+    assert.deepEqual((await prep()).c, ['2']);
+  });
+
+  test('checks an older version never managed to save are kept after updating', async () => {
+    await req('POST', '/api/cart', { week: WEEK, state: { v: 1, c: [1], s: [], x: [], prices: {}, qtys: {}, notes: { 1: 'big' } } });
+    const page = await phone('#list');
+    await page.evaluate(week => localStorage.setItem('bk-cart-' + week, JSON.stringify({ v: 1, c: [0, 2], s: [], x: [], prices: {}, qtys: {}, notes: {} })), WEEK);
+    await page.evaluate(() => openChecklist());
+    await ready(page);
+    await settled(page);
+    const s = await cart();
+    assert.deepEqual([s.c.sort(), s.notes], [[0, 1, 2], { 1: 'big' }]);
+  });
+
+  test('opens on a slow connection, before the rest of the code has loaded', async () => {
+    const context = await browser.newContext({ serviceWorkers: 'block' });
+    const page = await context.newPage();
+    phones.push(page);
+    page.on('pageerror', e => errors.push(e.message));
+    await stubCdn(page);
+    await page.route('**/lib/checklist-merge.mjs', async r => { await new Promise(f => setTimeout(f, 1_500)); await r.continue(); });
+    await page.goto(`${app.base}/#checklist`);
+    await item(page, 'Grapes').waitFor({ timeout: 5_000 });
+  });
+
+  test('typing a note is not interrupted by this phone’s own save', async () => {
+    const page = await phone();
+    await toggle(page, 'Grapes');
+    await item(page, 'Limes').locator('.cl-note-btn').click();
+    await page.fill('.cl-note-edit-input', 'the small');
+    await settled(page);
+    assert.equal(await page.inputValue('.cl-note-edit-input'), 'the small');
   });
 
   describe('changing the checklist from the X-Ray and Pantry', () => {

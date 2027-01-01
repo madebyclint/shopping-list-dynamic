@@ -22,6 +22,8 @@
   <script type="module">
     import { parseShoppingList, clNorm, xrayOnList } from './lib/shopping-list-parser.mjs';
     window.ShoppingListParser = { parseShoppingList, clNorm, xrayOnList };
+    import { emptyChecklist, mergeChecklist, sameChecklist } from './lib/checklist-merge.mjs';
+    window.ChecklistMerge = { emptyChecklist, mergeChecklist, sameChecklist };
   </script>
   <!-- scripts/build.mjs replaces null with { version, requiredVersion, commit, builtAt } -->
   <script>window.APP_BUILD = null;</script>
@@ -552,7 +554,7 @@ let _listText = '';         // raw shopping list markdown for live checklist
 let _weeklyListText = '';   // always holds the current week's list (never overwritten by event lists)
 let _sseSource    = null;
 let _clSaveTimer  = null;
-let _clLastReqId  = null; // prevents echoing our own SSE update back
+let _clSending    = null; // the save on its way: { reqId, state, done }
 
 // ── Utilities ────────────────────────────────────────────────────────────────
 const fmt  = n => '$' + parseFloat(n).toFixed(2);
@@ -2211,6 +2213,8 @@ let _clItems        = [];
 let _priceMap       = {};
 let _persistedPrices = {};  // master item prices from DB: normalized name → { price, unit }
 let _clState   = { v: 1, c: [], s: [], x: [], prices: {} };
+let _clBase    = structuredClone(_clState); // the saved checklist _clState's changes were made to
+let _clRev     = 0;        // and its revision
 let _clWeekKey = '';   // authoritative week key for all saves/loads
 let _clSort    = 'store'; // 'store' | 'meal'
 let _clFilter  = 'all'; // 'all' | 'unchecked'
@@ -2232,20 +2236,9 @@ async function clEnsureParsed() {
   if (!_clWeekKey) _clWeekKey = _manifest?.currentWeek || 'current';
   // Load checklist state (checked/skipped/extras) so budget calc is accurate
   if (_clState.c.length === 0 && _clState.s.length === 0 && _clState.x.length === 0) {
-    const dbState    = await clLoadFromDB(_clWeekKey);
-    const localState = clLoadLocal(_clWeekKey);
-    let bestState = null;
-    if (dbState    && dbState.v    === 1) bestState = dbState;
-    if (localState && localState.v === 1) {
-      const dbCount    = bestState ? (bestState.c.length + bestState.s.length) : -1;
-      const localCount = localState.c.length + localState.s.length;
-      if (localCount > dbCount) bestState = localState;
-    }
-    if (bestState) {
-      _clState = bestState;
-      if (!_clState.qtys)   _clState.qtys   = {};
-      if (!_clState.prices) _clState.prices = {};
-    }
+    const week = _clWeekKey;
+    const saved = await clLoadFromDB(week);
+    if (_clWeekKey === week && !_clRev) clUseState(week, saved); // unless a checklist was opened meanwhile
   }
   // Load persisted prices if not already loaded
   if (Object.keys(_persistedPrices).length === 0) {
@@ -2606,54 +2599,110 @@ function clSaveAudit() {
     } catch { /* ignore — cart state already saved */ }
   }, 1200);
 }
+// The saved checklist as { state, rev } (state is null if there is none yet), or
+// null if it can't be read.
 async function clLoadFromDB(weekKey) {
+  // On a slow connection this can run before the lib/ modules the checklist needs
+  // have loaded. They always run before DOMContentLoaded.
+  if (!window.ChecklistMerge) await new Promise(done => document.addEventListener('DOMContentLoaded', done, { once: true }));
   try {
     const r = await fetch('/api/cart?week=' + encodeURIComponent(weekKey));
     if (!r.ok) return null;
-    return await r.json();
+    return { state: await r.json(), rev: Number(r.headers.get('X-Checklist-Rev')) || 0 };
   } catch { return null; }
 }
-function clSaveLocal() {
-  if (!_clWeekKey) return;
+// This device's copy. `base` is kept with it so that changes that never reached
+// the server can still be told apart from old marks.
+function clStoreLocal(weekKey, state, base) {
   try {
-    localStorage.setItem('bk-cart-' + _clWeekKey, JSON.stringify(_clState));
+    localStorage.setItem('bk-cart-' + weekKey, JSON.stringify({ ...state, base }));
   } catch { /* storage full or private-browsing restriction */ }
+}
+function clSaveLocal() {
+  if (_clWeekKey) clStoreLocal(_clWeekKey, _clState, _clBase);
 }
 function clLoadLocal(weekKey) {
   try {
-    const raw = localStorage.getItem('bk-cart-' + weekKey);
-    if (!raw) return null;
-    const p = JSON.parse(raw);
-    return (p && p.v === 1) ? p : null;
+    const { base, ...state } = JSON.parse(localStorage.getItem('bk-cart-' + weekKey)) || {};
+    return state.v === 1 ? { state, base } : null;
   } catch { return null; }
 }
-// Of the server's and this device's copy, use the one with more marks: the local
-// one is ahead when a save failed. null if there is neither.
-function clPickState(dbState, localState) {
-  let best = null;
-  if (dbState    && dbState.v    === 1) best = dbState;
-  if (localState && localState.v === 1) {
-    const dbCount    = best ? best.c.length + best.s.length : -1;
-    const localCount = localState.c.length + localState.s.length;
-    if (localCount > dbCount) best = localState;
+// Switch to a week's checklist: what clLoadFromDB() returned, plus any changes
+// this device made that never got saved.
+function clUseState(weekKey, saved) {
+  const { emptyChecklist, mergeChecklist, sameChecklist } = window.ChecklistMerge;
+  const local = clLoadLocal(weekKey);
+  const empty = emptyChecklist();
+  const theirs = { ...empty, ...saved?.state };
+  const marks = s => s.c.length + s.s.length;
+  _clWeekKey = weekKey;
+  _clRev = saved?.rev || 0;
+  if (!saved) {
+    _clBase  = local?.base || empty;
+    _clState = { ...emptyChecklist(), ...local?.state };
+  } else {
+    _clBase = theirs;
+    if (local?.base) _clState = mergeChecklist(local.base, local.state, theirs);
+    // Copies from before 1.0.111 have no base: more marks means a save failed.
+    else if (local && marks(local.state) > marks(theirs)) _clState = mergeChecklist(empty, local.state, theirs);
+    else _clState = structuredClone(theirs);
+    clSaveLocal();
+    if (!sameChecklist(_clBase, _clState)) clSaveToDB();
   }
-  return best;
 }
-// Resolves to whether the save reached the server.
+// Take in a newer saved checklist, keeping changes made here since `base`.
+// Returns whether anything on screen changed.
+function clReceive(saved, base = _clBase) {
+  if (!saved.state || (saved.rev && saved.rev <= _clRev)) return false;
+  const { emptyChecklist, mergeChecklist, sameChecklist } = window.ChecklistMerge;
+  const before = _clState;
+  _clState = mergeChecklist(base, before, saved.state);
+  _clBase  = { ...emptyChecklist(), ...saved.state };
+  _clRev   = saved.rev || _clRev;
+  clSaveLocal();
+  if (!sameChecklist(_clBase, _clState)) clSaveToDB();
+  if (sameChecklist(before, _clState)) return false;
+  clParseMd(_listText);
+  clApplyQtyOverrides();
+  clApplyPriceOverrides();
+  clRender();
+  clUpdateTotals();
+  return true;
+}
+// The same for a checklist that isn't the one in memory.
+function clReceiveStored(weekKey, state, base) {
+  const local = clLoadLocal(weekKey);
+  const from = base || local?.base;
+  clStoreLocal(weekKey, local && from ? window.ChecklistMerge.mergeChecklist(from, local.state, state) : state, state);
+}
+// Send this device's changes. One save at a time, because each is worked out from
+// the one before. Resolves to whether everything reached the server.
 async function clSaveToDBNow() {
+  clearTimeout(_clSaveTimer);
   _clSaveTimer = null;
+  if (_clSending) {
+    await _clSending.done;
+    return clSaveToDBNow();
+  }
   if (!_clWeekKey) return false;
-  const reqId = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
-  _clLastReqId = reqId;
-  // Snapshot _clState at fire time (not at schedule time) to avoid stale-closure bug
-  const snapshot = JSON.parse(JSON.stringify(_clState));
+  if (window.ChecklistMerge.sameChecklist(_clBase, _clState)) return true;
+  const sending = { reqId: crypto.randomUUID?.() ?? String(Math.random()), state: structuredClone(_clState) };
+  sending.done = clSend(_clWeekKey, sending, _clBase).finally(() => { _clSending = null; });
+  _clSending = sending;
+  return sending.done;
+}
+async function clSend(week, { reqId, state }, base) {
   try {
     const r = await fetch('/api/cart', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ week: _clWeekKey, state: snapshot, reqId }),
+      body: JSON.stringify({ week, state, base, reqId }),
+      signal: AbortSignal.timeout?.(10_000), // a stuck save would block later ones
     });
     if (!r.ok) throw new Error('HTTP ' + r.status);
+    const saved = { state, ...await r.json() };
+    if (week === _clWeekKey) clReceive(saved, state);
+    else clReceiveStored(week, saved.state, state);
     return true; // live badge stays green
   } catch (err) {
     console.warn('Cart save to DB failed (state preserved in localStorage):', err.message);
@@ -2668,9 +2717,9 @@ function clSaveToDB() {
   _clSaveTimer = setTimeout(clSaveToDBNow, 400);
 }
 // Change this week's checklist from outside it (X-Ray, Pantry). _clState can't be
-// trusted there: it may be empty, out of date, or an event's, and saving replaces
-// the whole checklist. So load the saved one, apply `change` to it, and save. One
-// at a time, so quick taps don't overwrite each other. `change` returns false if
+// trusted there: it may be empty, out of date, or an event's. So load the saved
+// one, apply `change` to it, and save. One at a time, so each tap sees the one
+// before. `change` returns false if
 // there is nothing to save. Rejects, saving nothing, if the checklist can't be read.
 let _clWeekEdits = Promise.resolve();
 function clEditWeek(change) {
@@ -2688,21 +2737,16 @@ function clEditWeek(change) {
 async function clLoadWeek() {
   const week = _manifest?.currentWeek;
   if (!week) throw new Error('this week has not loaded');
-  if (_clSaveTimer) { // a tap in the checklist that hasn't been sent yet
-    clearTimeout(_clSaveTimer);
-    await clSaveToDBNow();
-  }
-  // Not clLoadFromDB(): it returns null both for "no checklist yet" and "failed".
-  const saved = await fetchJSON('/api/cart?week=' + encodeURIComponent(week));
-  _clState = { v: 1, c: [], s: [], x: [], prices: {}, qtys: {}, notes: {}, ...clPickState(saved, clLoadLocal(week)) };
-  _clWeekKey = week;
+  if (_clSaveTimer || _clSending) await clSaveToDBNow(); // a tap in the checklist that hasn't been sent yet
+  const saved = await clLoadFromDB(week);
+  if (!saved) throw new Error('the checklist could not be read');
+  clUseState(week, saved);
   try { _persistedPrices = await clFetchPrices(); } catch { /* keep the last known prices */ }
   _listText = _weeklyListText;
   clParseMd(_listText);
   clApplyQtyOverrides();
   clApplyPriceOverrides();
 }
-let _sseReconnecting = false;
 function clConnectSSE(weekKey) {
   if (_sseSource) { _sseSource.close(); _sseSource = null; }
   const badge = $('cl-live-badge');
@@ -2711,39 +2755,23 @@ function clConnectSSE(weekKey) {
     _sseSource = src;
     src.onopen = async () => {
       if (badge) badge.classList.remove('offline');
-      if (_sseReconnecting) {
-        // Re-fetch from DB on reconnect to catch any missed broadcasts
-        _sseReconnecting = false;
-        const latest = await clLoadFromDB(weekKey);
-        if (latest && latest.v === 1) {
-          _clState = latest;
-          clRender();
-          clUpdateTotals();
-        }
-      }
-      _sseReconnecting = false;
+      // Catch up on anything saved while this page wasn't connected, and send
+      // what couldn't be saved.
+      await _clSending?.done;
+      const latest = await clLoadFromDB(weekKey);
+      if (!latest || _sseSource !== src) return;
+      clReceive(latest);
+      if (!_clSaveTimer) clSaveToDBNow();
     };
     src.onmessage = e => {
       try {
         const msg = JSON.parse(e.data);
-        // Support both new { state, reqId } format and legacy bare-state format
-        const newState = (msg && msg.state !== undefined) ? msg.state : msg;
-        if (!newState || !Array.isArray(newState.c)) return; // malformed
-        if (msg.reqId && msg.reqId === _clLastReqId) return; // our own echo
-        // Cancel any pending save — the incoming state is authoritative
-        clearTimeout(_clSaveTimer);
-        _clState = newState;
-        if (!_clState.qtys)   _clState.qtys   = {};
-        if (!_clState.prices) _clState.prices = {};
-        if (!_clState.notes)  _clState.notes  = {};
-        clSaveLocal(); // keep localStorage in sync with incoming state too
-        clApplyPriceOverrides();
-        clApplyQtyOverrides();
-        clRender();
-        clUpdateTotals();
+        if (!Array.isArray(msg.state?.c)) return; // malformed
+        // Our own save can arrive here before its response does.
+        clReceive(msg, msg.reqId && msg.reqId === _clSending?.reqId ? _clSending.state : undefined);
       } catch {}
     };
-    src.onerror = () => { if (badge) badge.classList.add('offline'); _sseReconnecting = true; };
+    src.onerror = () => { if (badge) badge.classList.add('offline'); };
   } catch { if (badge) badge.classList.add('offline'); }
 }
 function clToggleCheck(idx) {
@@ -2978,19 +3006,8 @@ function clCopyURL() {
 async function openChecklist({ weekKey, listText } = {}) {
   history.pushState(null, '', '#checklist');
   if (listText != null) _listText = listText;
-  _clWeekKey = weekKey ?? _manifest?.currentWeek ?? 'current';
-  // Try DB first for cross-device state, fall back to localStorage
-  const dbState    = await clLoadFromDB(_clWeekKey);
-  const localState = clLoadLocal(_clWeekKey);
-  const bestState = clPickState(dbState, localState);
-  if (bestState) {
-    _clState = bestState;
-    if (!_clState.qtys)   _clState.qtys   = {};
-    if (!_clState.prices) _clState.prices = {};
-    if (!_clState.notes)  _clState.notes  = {};
-  } else {
-    _clState = { v: 1, c: [], s: [], x: [], prices: {}, qtys: {}, notes: {} };
-  }
+  const week = weekKey ?? _manifest?.currentWeek ?? 'current';
+  clUseState(week, await clLoadFromDB(week));
   // Load master item prices from DB (persists across weeks)
   try {
     _persistedPrices = await clFetchPrices();
@@ -3277,15 +3294,14 @@ async function openEventXray(evId) {
   renderXray(ev.xray, ev.shopping_list_md || '', []);
   const state = await clLoadFromDB(`event:${evId}`);
   if (_xrayEvent?.evId !== evId) return; // drawer closed or switched meanwhile
-  evXrayApplyState(evId, state);
+  evXrayApplyState(evId, state?.state);
 }
 
 // Adopt the event checklist state the server just wrote: re-render the drawer,
-// and overwrite the local copy — openChecklist() prefers whichever of local/DB
-// has more checked items, so a stale local copy would undo an uncheck.
+// and update this device's copy of it.
 function evXrayApplyState(evId, state) {
   if (!state) return;
-  try { localStorage.setItem('bk-cart-event:' + evId, JSON.stringify(state)); } catch { /* private mode */ }
+  clReceiveStored('event:' + evId, state);
   if (_clWeekKey === `event:${evId}` && $('checklist-overlay')?.classList.contains('show')) return; // SSE refreshes it
   const ev = _evEvents.find(e => e.id === evId);
   if (!ev || _xrayEvent?.evId !== evId) return;
@@ -3994,7 +4010,7 @@ async function renderEvPrep(ev) {
   panel.dataset.evId      = String(ev.id);
 }
 
-async function saveEvPrepState(evId) {
+async function saveEvPrepState(evId, tapped) {
   const panel   = $('ev-subtab-prep');
   if (!panel || panel.dataset.evId !== String(evId)) return;
   const prepKey = panel.dataset.prepKey;
@@ -4002,11 +4018,14 @@ async function saveEvPrepState(evId) {
   panel.querySelectorAll('input[data-prep-idx]:checked').forEach(cb => {
     checked.push(cb.dataset.prepIdx);
   });
+  // What was checked before this tap, so only this tap is saved.
+  const before = checked.filter(i => i !== tapped.dataset.prepIdx);
+  if (!tapped.checked) before.push(tapped.dataset.prepIdx);
   try {
     await fetch('/api/cart', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ week: prepKey, state: { v: 1, c: checked, s: [], x: [] } }),
+      body: JSON.stringify({ week: prepKey, state: { v: 1, c: checked, s: [], x: [] }, base: { c: before } }),
     });
   } catch { /* non-critical */ }
 }
@@ -4017,7 +4036,7 @@ document.addEventListener('change', async e => {
   if (!cb || !_evCurrentId) return;
   const row = cb.closest('.ev-prep-item');
   if (row) row.classList.toggle('done', cb.checked);
-  await saveEvPrepState(_evCurrentId);
+  await saveEvPrepState(_evCurrentId, cb);
 });
 
 // ── Budget sub-tab ─────────────────────────────────────────────────────────────

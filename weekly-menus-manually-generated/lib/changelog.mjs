@@ -4,6 +4,15 @@
 export const CHANGELOG = [
   {
     date: '2026-12-31',
+    title: 'Shopping together no longer loses changes',
+    items: [
+      'If two of you change the Live Checklist at the same time, both changes are now kept. Before, one could disappear. If you both change the same item, the last change wins. Event checklists and prep lists work the same way.',
+      'Changes you make without a signal, including unchecking something, are saved when you’re back online with the checklist open, or the next time you open it.',
+      'You’ll be asked to update, because an older version could still overwrite the other person’s changes.',
+    ],
+  },
+  {
+    date: '2026-12-31',
     title: 'Planning remembers your recent meals',
     items: [
       'When you plan a week with Claude or Generate Prompt, it now knows what you had in your last six saved weeks, so it can avoid repeats. It had been looking at an old list.',

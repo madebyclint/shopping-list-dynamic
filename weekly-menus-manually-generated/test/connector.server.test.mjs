@@ -108,6 +108,28 @@ describe('connector', { skip: skipReason }, () => {
       assert.equal((await call('edit_shopping_list_item', { name: 'Unicorn', action: 'check' })).updated, false);
     });
 
+    test('changes made at the same moment are all kept', async () => {
+      const empty = { v: 1, c: [], s: [], x: [] };
+      await req('POST', '/api/cart', { week: WEEK, state: empty });
+      const names = ['Ice', 'Tea', 'Soap', 'Foil', 'Salt'];
+      await Promise.all([
+        ...names.map(name => call('add_shopping_item', { name })),
+        call('edit_shopping_list_item', { name: 'Eggplant', action: 'check' }),
+        req('POST', '/api/cart', { week: WEEK, base: empty, state: { ...empty, c: [0] } }),
+      ]);
+      const s = await cart(WEEK);
+      assert.deepEqual([[...s.c].sort(), s.x.map(x => x.n).sort()], [[0, 1], [...names].sort()]);
+    });
+
+    test('each save has a higher revision, and a page without `base` (before 1.0.111) still saves', async () => {
+      const rev = async () => Number((await fetch(`${app.base}/api/cart?week=${WEEK}`)).headers.get('x-checklist-rev'));
+      const first = await rev();
+      const { body } = await req('POST', '/api/cart', { week: WEEK, state: { v: 1, c: [1], s: [], x: [] } });
+      assert.ok(body.rev > first && body.rev === await rev());
+      assert.deepEqual([(await cart(WEEK)).c, body.state.c], [[1], [1]]);
+      assert.equal((await fetch(`${app.base}/api/cart?week=nothing-here`)).headers.get('x-checklist-rev'), '0');
+    });
+
     test('update_this_week changes only the fields it is given', async () => {
       const before = await call('get_this_week');
       assert.deepEqual((await call('update_this_week', { weekLabel: 'New label' })).changedFields, ['weekLabel']);

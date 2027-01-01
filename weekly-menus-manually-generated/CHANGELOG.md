@@ -4,6 +4,26 @@ All notable changes to this app are recorded here, one entry per version bump
 in `package.json` (shown in the app's Settings tab and at `/api/meta`). The
 plain-language version people see in the app is `lib/changelog.mjs`.
 
+## 1.0.111 — 2026-12-31
+
+### Fixed
+- Saving a checklist replaced all of it, so two phones saving at once lost one
+  phone's change. Pages now send `base`, the saved checklist they started from, and
+  the server applies only the difference (`lib/checklist-merge.mjs`), one save at a
+  time per checklist. The connector's checklist tools, the event X-Ray and event
+  prep do the same.
+- Live updates no longer discard a tap that hasn't been sent yet.
+- Each device stores `base` with its copy, so changes made offline (including
+  unchecking) survive a reload and are sent on reconnecting.
+- A device that couldn't load the checklist no longer replaces the saved one.
+
+### Changed
+- `/api/cart` returns a revision (`X-Checklist-Rev`, and `rev` in live updates), so
+  pages ignore updates older than what they have. It comes from `updated_at`; the
+  database is unchanged.
+- `requiredVersion` is 1.0.111, because older pages don't send `base` and still
+  replace the whole checklist.
+
 ## 1.0.110 — 2026-12-31
 
 ### Added
