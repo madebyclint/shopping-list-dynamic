@@ -1,7 +1,7 @@
 // Combining two people's changes to one checklist (lib/checklist-merge.mjs).
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { emptyChecklist, mergeChecklist, sameChecklist } from '../lib/checklist-merge.mjs';
+import { emptyChecklist, mergeChecklist, sameChecklist, alignChecklist, itemNames } from '../lib/checklist-merge.mjs';
 
 const list = parts => ({ ...emptyChecklist(), ...parts });
 const merge = (base, mine, theirs) => mergeChecklist(list(base), list(mine), list(theirs));
@@ -48,5 +48,26 @@ describe('merging two checklists', () => {
     const base = {}, mine = { c: [1] }, theirs = { v: 1, c: [0] };
     assert.deepEqual(mergeChecklist(base, mine, theirs).c, [0, 1]);
     assert.deepEqual([base, mine, theirs], [{}, { c: [1] }, { v: 1, c: [0] }]);
+  });
+});
+
+describe('when the shopping list changes', () => {
+  const was = ['grapes', 'eggplant', 'limes'], now = ['apples', 'limes', 'grapes'];
+
+  test('everything moves with its item, and a removed item loses its marks', () => {
+    const got = alignChecklist(list({ names: was, c: [0, 1], s: [2], qtys: { 0: 2 }, prices: { 0: 0, 1: 5 }, notes: { 2: 'ripe' }, x: [{ n: 'Ice' }] }), now);
+    same(got, { c: [2], s: [1], qtys: { 2: 2 }, prices: { 2: 0 }, notes: { 1: 'ripe' }, x: [{ n: 'Ice' }] });
+    assert.deepEqual(got.names, now);
+  });
+  test('changes made on the old list land on the right items of the new one', () => {
+    same(merge({ names: was, c: [0] }, { names: was, c: [2] }, { names: now, c: [2, 0] }), { c: [0, 1] });
+  });
+  test('without names, positions are taken as they are', () => {
+    same(alignChecklist(list({ c: [1] }), now), { c: [1] });
+    same(alignChecklist(list({ c: [1], names: was }), undefined), { c: [1] });
+  });
+  test('names ignore quantities and meals, and number repeats', () => {
+    assert.deepEqual(itemNames('PRODUCE\n- Limes (3) — Tacos — $2\n- Grapes\n- limes (1 lb)\n- 豆腐'), ['limes', 'grapes', 'limes#2', '豆腐']);
+    assert.deepEqual(itemNames(null), []);
   });
 });

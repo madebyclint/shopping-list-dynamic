@@ -46,7 +46,7 @@ import * as z from 'zod/v4';
 import { APP_FILES } from './scripts/app-files.mjs';
 // The Live Checklist's own parser — the event checklist tools use it directly so
 // their item indices always match what the client writes to cart_state.
-import { emptyChecklist, mergeChecklist } from './lib/checklist-merge.mjs';
+import { emptyChecklist, mergeChecklist, alignChecklist, itemNames } from './lib/checklist-merge.mjs';
 import { parseShoppingList, clNorm, normUnit, findItemIndex, xrayOnList, xrayFindItemIndex } from './lib/shopping-list-parser.mjs';
 
 // ── Load .env.local as fallback when env vars are missing (local dev) ─────────
@@ -420,9 +420,22 @@ if (HAS_BUILD) {
 // and the MCP checklist tools.
 const CART_COLUMNS = 'state, (EXTRACT(EPOCH FROM updated_at) * 1000000)::bigint AS rev';
 
+// The item names a checklist's indices refer to, or undefined if it has no list.
+async function listNames(weekKey, db = pool) {
+  const event = /^event:(\d{1,9})$/.exec(weekKey);
+  const { rows } = event
+    ? await db.query('SELECT shopping_list_md AS md FROM special_events WHERE id = $1', [event[1]])
+    : await db.query('SELECT content_md AS md FROM shopping_lists WHERE week_date = $1', [weekKey]);
+  const names = itemNames(rows[0]?.md);
+  return names.length ? names : undefined;
+}
+
+// `names` is added here and never stored: saved indices always match the saved list.
 async function readCart(weekKey, db = pool) {
   const { rows } = await db.query(`SELECT ${CART_COLUMNS} FROM cart_state WHERE week_key = $1`, [weekKey]);
-  return { state: rows[0]?.state ?? null, rev: Number(rows[0]?.rev ?? 0) };
+  const names = await listNames(weekKey, db);
+  const state = rows[0]?.state ?? null;
+  return { state: state && { ...state, names }, rev: Number(rows[0]?.rev ?? 0), names };
 }
 
 async function readCartState(weekKey) {
@@ -432,6 +445,19 @@ async function readCartState(weekKey) {
 // Until the transaction ends, other saves to this checklist wait their turn.
 async function lockCart(db, weekKey) {
   await db.query("SELECT pg_advisory_xact_lock(hashtext('cart:' || $1))", [weekKey]);
+}
+
+async function writeCart(db, weekKey, { names: _, ...state }, names) {
+  // clock_timestamp(), not NOW(): NOW() is when this save started waiting.
+  const { rows } = await db.query(
+    `INSERT INTO cart_state (week_key, state, updated_at)
+     VALUES ($1, $2, clock_timestamp())
+     ON CONFLICT (week_key)
+     DO UPDATE SET state = EXCLUDED.state, updated_at = EXCLUDED.updated_at
+     RETURNING ${CART_COLUMNS}`,
+    [weekKey, JSON.stringify(state)],
+  );
+  return { state: { ...rows[0].state, names }, rev: Number(rows[0].rev) };
 }
 
 // Saves change(current state) and returns the saved { state, rev }. `change` gets
@@ -444,20 +470,68 @@ async function updateCart(weekKey, change, reqId) {
     const next = change(current.state);
     if (!next) return current;
     changed = true;
-    // clock_timestamp(), not NOW(): NOW() is when this save started waiting.
-    const { rows } = await db.query(
-      `INSERT INTO cart_state (week_key, state, updated_at)
-       VALUES ($1, $2, clock_timestamp())
-       ON CONFLICT (week_key)
-       DO UPDATE SET state = EXCLUDED.state, updated_at = EXCLUDED.updated_at
-       RETURNING ${CART_COLUMNS}`,
-      [weekKey, JSON.stringify(next)],
-    );
-    return { state: rows[0].state, rev: Number(rows[0].rev) };
+    return writeCart(db, weekKey, alignChecklist(next, current.names), current.names);
   });
   // Push to all connected clients for this week (real-time sync)
   if (changed) broadcast(weekKey, saved.state, reqId || null, saved.rev);
   return saved;
+}
+
+// Call in the transaction that changes a shopping list, after lockCart(): moves the
+// saved checks, prices and notes to where their items are now. Renaming an item
+// leaves the order alone, so there the positions are right and the names aren't.
+async function moveChecks(db, weekKey, oldMd, newMd, { renaming = false } = {}) {
+  const { rows } = await db.query('SELECT state FROM cart_state WHERE week_key = $1', [weekKey]);
+  if (!rows[0]) return;
+  const from = itemNames(oldMd), to = itemNames(newMd);
+  const state = renaming && from.length === to.length ? rows[0].state : alignChecklist({ ...rows[0].state, names: from }, to);
+  await writeCart(db, weekKey, state);
+}
+
+// Tells open checklists that their shopping list changed. Call after the commit.
+async function announceList(weekKey) {
+  try {
+    const { state, rev, names } = await readCart(weekKey);
+    broadcast(weekKey, state || { ...emptyChecklist(), names }, null, rev);
+  } catch (err) { // the list is saved; phones catch up when they reconnect
+    console.error('announceList:', err.message);
+  }
+}
+
+// Saves rewrite(current list) as a week's shopping list (null = leave it alone).
+// Every change to a saved weekly list goes through here, so checks stay with their
+// items. Call announceList() once it is committed.
+async function rewriteWeekList(db, weekKey, rewrite, options) {
+  await lockCart(db, weekKey);
+  const { rows } = await db.query('SELECT content_md FROM shopping_lists WHERE week_date = $1', [weekKey]);
+  const before = rows[0]?.content_md ?? null;
+  const after = rewrite(before);
+  if (after == null || after === before) return;
+  await db.query(
+    `INSERT INTO shopping_lists (week_date, content_md, updated_at)
+     VALUES ($1, $2, NOW())
+     ON CONFLICT (week_date)
+     DO UPDATE SET content_md = EXCLUDED.content_md, updated_at = NOW()`,
+    [weekKey, after],
+  );
+  await moveChecks(db, weekKey, before, after, options);
+}
+
+async function saveWeekList(weekKey, rewrite, options) {
+  await inTransaction(db => rewriteWeekList(db, weekKey, rewrite, options));
+  await announceList(weekKey);
+}
+
+// Moves an item to another store. Returns moveItemToStore()'s result, or null if
+// the week has no list.
+async function setItemStore(weekKey, name, store) {
+  let result = null;
+  await saveWeekList(weekKey, md => {
+    if (md == null) return null;
+    result = moveItemToStore(md, name, store);
+    return result.changed ? result.md : null;
+  });
+  return result;
 }
 
 // Saves only what changed between `base` (what the caller read) and `state`, so
@@ -1353,14 +1427,9 @@ async function importWeekToDb(payload) {
       [weekDate, effectiveLabel, menuMd.trim()],
     );
 
-    // 2. Upsert shopping_lists
-    await db.query(
-      `INSERT INTO shopping_lists (week_date, content_md, updated_at)
-       VALUES ($1, $2, NOW())
-       ON CONFLICT (week_date)
-       DO UPDATE SET content_md = EXCLUDED.content_md, updated_at = NOW()`,
-      [weekDate, shoppingListMd.trim()],
-    );
+    // 2. Save the shopping list. If this week is being imported again, its checks stay
+    // with their items.
+    await rewriteWeekList(db, weekDate, () => shoppingListMd.trim());
 
     // 3. Update manifest: the current week becomes Last Week, and the new one replaces
     // it. All other top-level keys are kept. Importing the same week again, or an
@@ -1431,6 +1500,7 @@ async function importWeekToDb(payload) {
       );
     }
   });
+  await announceList(weekDate);
 
   return { ok: true, weekDate, weekLabel: effectiveLabel };
 }
@@ -1602,49 +1672,25 @@ async function logSpecialEventReceipt(ev, rawStore, rawAmount) {
   return rows[0];
 }
 
-// The event checklist's c/s/qtys/prices/notes are keyed by planned-item INDEX.
-// When the shopping list is rewritten those indices shift, so carry each item's
-// state over to its new index by name (items no longer on the list are dropped;
-// ad-hoc extras in `x` are untouched). Returns null if nothing needs to change.
-function remapEventCartState(state, oldMd, newMd) {
-  const oldItems = oldMd ? parseShoppingList(oldMd).items : [];
-  const newItems = newMd ? parseShoppingList(newMd).items : [];
-  const nameOf = it => normItemName(it.displayName);
-  const newIdx = new Map();
-  newItems.forEach((it, i) => { if (!newIdx.has(nameOf(it))) newIdx.set(nameOf(it), i); });
-  const map = old => (oldItems[old] ? (newIdx.get(nameOf(oldItems[old])) ?? -1) : -1);
-  const out = { ...state, c: [], s: [], qtys: {}, prices: {}, notes: {} };
-  for (const k of ['c', 's']) {
-    out[k] = [...new Set((state[k] || []).map(map).filter(i => i !== -1))];
-  }
-  for (const k of ['qtys', 'prices', 'notes']) {
-    for (const [oi, v] of Object.entries(state[k] || {})) {
-      const n = map(Number(oi));
-      if (n !== -1) out[k][String(n)] = v;
-    }
-  }
-  return JSON.stringify(out) === JSON.stringify(state) ? null : out;
-}
-
 async function updateSpecialEventFields(id, updates) {
-  let remapFrom = null;
-  if ('shopping_list_md' in updates) {
-    const { rows } = await pool.query('SELECT shopping_list_md FROM special_events WHERE id = $1', [id]);
-    remapFrom = rows[0] ? (rows[0].shopping_list_md || '') : null;
-  }
   const fields = [], vals = [];
   for (const [k, v] of Object.entries(updates)) {
     if (EVENT_FIELDS.includes(k)) { fields.push(`${k} = $${fields.length + 1}`); vals.push(k === 'xray' ? eventXrayParam(v) : v); }
   }
   if (!fields.length) throw { status: 400, error: 'no_valid_fields' };
   vals.push(id);
-  const { rows } = await pool.query(
-    `UPDATE special_events SET ${fields.join(', ')} WHERE id = $${vals.length} RETURNING *`, vals,
-  );
-  if (remapFrom !== null && rows[0] && remapFrom !== (rows[0].shopping_list_md || '')) {
-    const key = `event:${id}`;
-    await updateCart(key, state => state && remapEventCartState(state, remapFrom, rows[0].shopping_list_md || ''));
-  }
+  const key = `event:${id}`;
+  const newList = 'shopping_list_md' in updates;
+  const rows = await inTransaction(async db => {
+    if (newList) await lockCart(db, key);
+    const old = newList && (await db.query('SELECT shopping_list_md FROM special_events WHERE id = $1', [id])).rows[0];
+    const saved = await db.query(
+      `UPDATE special_events SET ${fields.join(', ')} WHERE id = $${vals.length} RETURNING *`, vals,
+    );
+    if (old) await moveChecks(db, key, old.shopping_list_md, saved.rows[0].shopping_list_md);
+    return saved.rows;
+  });
+  if (newList && rows[0]) await announceList(key);
   return rows[0];
 }
 
@@ -2720,19 +2766,12 @@ app.patch('/api/rename-list-item', async (req, res) => {
   const updated = [];
   try {
     // 1. Update shopping list markdown
-    const sl = await pool.query(
-      'SELECT content_md FROM shopping_lists WHERE week_date = $1', [weekDate],
-    );
-    if (sl.rows.length) {
-      const newMd = sl.rows[0].content_md.split(oldName).join(newName);
-      if (newMd !== sl.rows[0].content_md) {
-        await pool.query(
-          'UPDATE shopping_lists SET content_md = $1 WHERE week_date = $2',
-          [newMd, weekDate],
-        );
-        updated.push('shopping_list');
-      }
-    }
+    await saveWeekList(weekDate, md => {
+      if (md == null) return null;
+      const newMd = md.split(oldName).join(newName);
+      if (newMd !== md) updated.push('shopping_list');
+      return newMd;
+    }, { renaming: true });
 
     // 2. Update meals-ingredients (X-Ray) — exact string replace in buy_these / pantry arrays
     const mi = await pool.query(
@@ -2792,21 +2831,13 @@ app.patch('/api/set-item-store', async (req, res) => {
     return res.status(400).json({ error: 'weekDate, name, store are required' });
   }
   try {
-    const { rows } = await pool.query(
-      'SELECT content_md FROM shopping_lists WHERE week_date = $1', [weekDate],
-    );
-    if (!rows.length) return res.status(404).json({ error: 'not_found' });
-
-    const result = moveItemToStore(rows[0].content_md, name, store);
+    const result = await setItemStore(weekDate, name, store);
+    if (!result) return res.status(404).json({ error: 'not_found' });
     if (!result.found) return res.status(404).json({ error: 'item_not_found' });
     if (!result.changed) {
       return res.json({ updated: false, name: result.displayName, store: result.store });
     }
 
-    await pool.query(
-      'UPDATE shopping_lists SET content_md = $1 WHERE week_date = $2',
-      [result.md, weekDate],
-    );
     res.json({ updated: true, name: result.displayName, store: result.store });
   } catch (err) {
     console.error('PATCH /api/set-item-store:', err.message);
@@ -3563,9 +3594,8 @@ function buildMcpServer() {
     },
   }, async ({ name, store }) => {
     const weekKey = await getCurrentWeekKey();
-    const listMd = await getWeekContentMd('shopping_lists', weekKey);
-    if (!listMd) return toolError('No shopping list found for the current week.');
-    const result = moveItemToStore(listMd, name, store);
+    const result = await setItemStore(weekKey, name, store);
+    if (!result) return toolError('No shopping list found for the current week.');
     if (!result.found) {
       return toolJson({
         updated: false,
@@ -3576,12 +3606,11 @@ function buildMcpServer() {
     if (!result.changed) {
       return toolJson({ updated: false, reason: 'already_there', message: `"${result.displayName}" is already filed under "${result.store}".` });
     }
-    await pool.query('UPDATE shopping_lists SET content_md = $1 WHERE week_date = $2', [result.md, weekKey]);
     return toolJson({ updated: true, name: result.displayName, store: result.store });
   });
 
   server.registerTool('update_this_week', {
-    description: "Edit the CURRENT week in place without rolling to a new week (swap a meal, rewrite the menu, fix the shopping list, change the label or shopping date). Pass only the fields you want to change; everything else is left alone. Does not touch meal history, planning notes, or the cart's checked/skipped state. Call get_this_week first and send back complete replacement text for any markdown field you change. Caution: checked/skipped/qty/price marks on planned items are stored by position, so if shoppingListMd reorders or adds/removes items, re-verify them with get_this_week afterward. For single-item tweaks prefer edit_shopping_list_item or set_item_store; to start a new week use import_new_week.",
+    description: "Edit the CURRENT week in place without rolling to a new week (swap a meal, rewrite the menu, fix the shopping list, change the label or shopping date). Pass only the fields you want to change; everything else is left alone. Does not touch meal history or planning notes. Call get_this_week first and send back complete replacement text for any markdown field you change. Checks, skips, quantities, prices and notes stay with their items by name when shoppingListMd changes, so keep an item's name the same unless it really is a different item: a renamed or removed item loses them. For single-item tweaks prefer edit_shopping_list_item or set_item_store; to start a new week use import_new_week.",
     inputSchema: {
       weekLabel: z.string().min(1).optional().describe('e.g. "Mon Oct 5 - Fri Oct 9, 2026"'),
       shoppingDate: z.string().optional().describe('Shopping trip date, YYYY-MM-DD'),
@@ -3616,11 +3645,12 @@ function buildMcpServer() {
       if (!rowCount) return toolError(`No menu row found for ${weekKey}.`);
     }
     if (shoppingListMd != null) {
-      const { rowCount } = await pool.query(
-        'UPDATE shopping_lists SET content_md = $1, updated_at = NOW() WHERE week_date = $2',
-        [shoppingListMd.trim(), weekKey],
-      );
-      if (!rowCount) return toolError(`No shopping list row found for ${weekKey}.`);
+      let found = false;
+      await saveWeekList(weekKey, md => {
+        found = md != null;
+        return found ? shoppingListMd.trim() : null;
+      });
+      if (!found) return toolError(`No shopping list row found for ${weekKey}.`);
     }
     if (weekLabel != null || shoppingDate != null || meals != null) {
       const next = { ...manifest };

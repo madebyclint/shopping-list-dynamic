@@ -317,7 +317,8 @@ also needs `npx playwright install chromium`. Lives in `test/`:
   and the spend totals.
 - **`connector.server.test.mjs`** — connector sign-in, and the weekly, event and
   pantry tools.
-- **`checklist-merge.test.mjs`** — combining two people's changes to one checklist.
+- **`checklist-merge.test.mjs`** — combining two people's changes to one checklist, and
+  moving checks when the shopping list changes.
 - **`checklist.browser.test.mjs`** — the Live Checklist: marks survive a reload
   and sync between two phones.
 - **`typed-text.browser.test.mjs`** — text people type is shown as text on every

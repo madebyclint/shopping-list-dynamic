@@ -5,7 +5,7 @@ import { describe, test, before, after, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { chromium } from 'playwright';
-import { startApp, seedWeek, requester, skipReason, stubCdn } from '../test-helpers/app.mjs';
+import { startApp, seedWeek, requester, connectMcp, skipReason, stubCdn } from '../test-helpers/app.mjs';
 
 const noBrowser = existsSync(chromium.executablePath()) || process.env.CI
   ? false : 'Chromium is not installed (npx playwright install chromium)';
@@ -49,7 +49,15 @@ describe('Live Checklist in the browser', { skip: skipReason || noBrowser }, () 
   const state = (page, name) => item(page, name).getAttribute('data-state');
   const becomes = (page, name, want) => page.locator(`#cl-body .cl-item[data-state="${want}"]`, { hasText: name }).waitFor();
   const saved = page => page.waitForResponse(r => r.url().endsWith('/api/cart') && r.request().method() === 'POST');
-  const cart = async () => (await req('GET', `/api/cart?week=${WEEK}`)).body;
+  const cart = async () => {
+    const { names, ...state } = (await req('GET', `/api/cart?week=${WEEK}`)).body || {};
+    return state;
+  };
+  const claude = async (tool, args) => {
+    const mcp = await connectMcp(app);
+    try { assert.ok(!(await mcp.call(tool, args)).isError); } finally { await mcp.close(); }
+  };
+  const LONGER = LIST.replace('- Grapes', '- Apples — Ragu — $1.00\n- Grapes');
   const reopen = async page => { await page.reload(); await ready(page); };
 
   test('checked, skipped, added and noted items survive a reload', async () => {
@@ -255,6 +263,86 @@ describe('Live Checklist in the browser', { skip: skipReason || noBrowser }, () 
     await settled(page);
     const s = await cart();
     assert.deepEqual([s.c.sort(), s.notes], [[0, 1, 2], { 1: 'big' }]);
+  });
+
+  describe('when the list is rewritten', () => {
+    afterEach(() => app.pool.query('UPDATE shopping_lists SET content_md = $1 WHERE week_date = $2', [LIST, WEEK]));
+
+    test('open phones show the new list with checks on the same items', async () => {
+      const a = await phone(), b = await phone();
+      await toggle(a, 'Grapes');
+      await settled(a);
+      await claude('update_this_week', { shoppingListMd: LONGER });
+      for (const p of [a, b]) {
+        await item(p, 'Apples').waitFor();
+        assert.deepEqual([await state(p, 'Apples'), await state(p, 'Grapes'), await state(p, 'Eggplant')], ['unchecked', 'checked', 'unchecked']);
+      }
+      await toggle(b, 'Limes');
+      await becomes(a, 'Limes', 'checked');
+      assert.deepEqual((await cart()).c.sort(), [1, 3]);
+    });
+
+    test('items checked offline on the old list stay checked', async () => {
+      const page = await phone();
+      await page.route('**/api/cart**', r => r.abort());
+      await page.evaluate(() => _sseSource.close());
+      const failed = page.waitForEvent('requestfailed', r => r.url().endsWith('/api/cart'));
+      await toggle(page, 'Limes');
+      await failed;
+      await claude('update_this_week', { shoppingListMd: LONGER });
+      await page.unroute('**/api/cart**');
+      await reopen(page);
+      await item(page, 'Apples').waitFor();
+      await settled(page);
+      assert.equal(await state(page, 'Limes'), 'checked');
+      assert.deepEqual((await cart()).c, [3]);
+    });
+
+    test('a page left open since before the change gets the new list', async () => {
+      await req('POST', '/api/cart', { week: WEEK, state: { v: 1, c: [0], s: [], x: [] } });
+      const page = await phone('#list');
+      await page.waitForFunction(() => _weeklyListText);
+      await claude('update_this_week', { shoppingListMd: LONGER });
+      await page.evaluate(() => openChecklist());
+      await item(page, 'Apples').waitFor();
+      assert.equal(await state(page, 'Grapes'), 'checked');
+      assert.equal(await state(page, 'Apples'), 'unchecked');
+    });
+
+    test('moving an item to another store in the app keeps the checks', async () => {
+      await app.pool.query('UPDATE shopping_lists SET content_md = $1 WHERE week_date = $2', ['# List\n\n## Shopping List by Trip\n\n### Aldi\n- Grapes\n- Eggplant\n\n### Target\n- Foil', WEEK]);
+      const page = await phone();
+      await toggle(page, 'Grapes');
+      await page.evaluate(() => clMoveItemStore(0, 'Target'));
+      await settled(page);
+      assert.deepEqual([await state(page, 'Grapes'), await state(page, 'Eggplant'), await state(page, 'Foil')], ['checked', 'unchecked', 'unchecked']);
+      const order = await page.locator('#cl-body .cl-item').allTextContents();
+      assert.match(order.join('|'), /Eggplant.*(Foil.*Grapes|Grapes.*Foil)/s);
+    });
+
+    test('an open event checklist follows its list too', async () => {
+      await claude('create_event', { name: 'Feast', date: '2027-02-06', shoppingListMd: LIST });
+      const { id } = (await req('GET', '/api/special-events')).body.events.find(e => e.name === 'Feast');
+      const page = await phone('#list');
+      await page.evaluate(({ id, listText }) => openChecklist({ weekKey: `event:${id}`, listText }), { id, listText: LIST });
+      await ready(page);
+      await toggle(page, 'Grapes');
+      await settled(page);
+      await claude('update_event', { eventId: id, updates: { shoppingListMd: LONGER } });
+      await item(page, 'Apples').waitFor();
+      assert.deepEqual([await state(page, 'Apples'), await state(page, 'Grapes')], ['unchecked', 'checked']);
+      assert.ok(!(await page.evaluate(() => _weeklyListText)).includes('Apples'), 'the weekly list must not change');
+    });
+
+    test('renaming a checked item keeps its check on both phones', async () => {
+      const a = await phone(), b = await phone();
+      await toggle(a, 'Grapes');
+      await a.evaluate(() => clRenameItem(0, 'Grapes', 'Red grapes'));
+      await becomes(b, 'Red grapes', 'checked');
+      await settled(a);
+      assert.equal(await state(a, 'Red grapes'), 'checked');
+      assert.deepEqual((await cart()).c, [0]);
+    });
   });
 
   test('opens on a slow connection, before the rest of the code has loaded', async () => {

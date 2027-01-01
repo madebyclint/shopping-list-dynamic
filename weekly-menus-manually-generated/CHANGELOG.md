@@ -4,6 +4,19 @@ All notable changes to this app are recorded here, one entry per version bump
 in `package.json` (shown in the app's Settings tab and at `/api/meta`). The
 plain-language version people see in the app is `lib/changelog.mjs`.
 
+## 1.0.112 — 2026-12-31
+
+### Fixed
+- Weekly checks are stored by position, and rewriting the list left them where they
+  were. Every rewrite (`update_this_week`, `set_item_store`, `/api/set-item-store`,
+  renames, and importing the same week again) now goes through `rewriteWeekList()`,
+  which moves them with their items in the same transaction. Events use the same code.
+- Checklists sent to and from the server carry `names`, the items their positions
+  refer to, so changes made on an old copy of the list land on the right items.
+  `names` is never stored; the database is unchanged.
+- Open checklists load the new list when it changes, including event checklists.
+- Two items moved to other stores at the same time are both moved.
+
 ## 1.0.111 — 2026-12-31
 
 ### Fixed

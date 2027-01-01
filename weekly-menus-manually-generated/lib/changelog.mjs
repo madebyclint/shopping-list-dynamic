@@ -4,6 +4,15 @@
 export const CHANGELOG = [
   {
     date: '2026-12-31',
+    title: 'Checks stay with their items',
+    items: [
+      'When this week’s shopping list changes after you’ve started checking things off, your checks, notes, quantities and prices now stay with the right items. Before, they could end up on a different item. This covers changes made by Claude, moving an item to another store, and importing the same week again.',
+      'If you have the Live Checklist open when the list changes, the new list now appears by itself.',
+      'An item that’s taken off the list, or that Claude gives a new name, loses its check.',
+    ],
+  },
+  {
+    date: '2026-12-31',
     title: 'Shopping together no longer loses changes',
     items: [
       'If two of you change the Live Checklist at the same time, both changes are now kept. Before, one could disappear. If you both change the same item, the last change wins. Event checklists and prep lists work the same way.',

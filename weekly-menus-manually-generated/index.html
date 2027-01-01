@@ -22,8 +22,8 @@
   <script type="module">
     import { parseShoppingList, clNorm, xrayOnList } from './lib/shopping-list-parser.mjs';
     window.ShoppingListParser = { parseShoppingList, clNorm, xrayOnList };
-    import { emptyChecklist, mergeChecklist, sameChecklist } from './lib/checklist-merge.mjs';
-    window.ChecklistMerge = { emptyChecklist, mergeChecklist, sameChecklist };
+    import * as ChecklistMerge from './lib/checklist-merge.mjs';
+    window.ChecklistMerge = ChecklistMerge;
   </script>
   <!-- scripts/build.mjs replaces null with { version, requiredVersion, commit, builtAt } -->
   <script>window.APP_BUILD = null;</script>
@@ -2628,18 +2628,20 @@ function clLoadLocal(weekKey) {
   } catch { return null; }
 }
 // Switch to a week's checklist: what clLoadFromDB() returned, plus any changes
-// this device made that never got saved.
-function clUseState(weekKey, saved) {
-  const { emptyChecklist, mergeChecklist, sameChecklist } = window.ChecklistMerge;
-  const local = clLoadLocal(weekKey);
-  const empty = emptyChecklist();
-  const theirs = { ...empty, ...saved?.state };
+// this device made that never got saved. Set _listText first: marks are matched to
+// the list on screen, which is then replaced if the saved one is different.
+function clUseState(weekKey, saved, local = clLoadLocal(weekKey)) {
+  const { emptyChecklist, mergeChecklist, sameChecklist, alignChecklist, itemNames } = window.ChecklistMerge;
+  const shown = itemNames(_listText);
+  const names = shown.length ? shown : undefined;
+  const empty = { ...emptyChecklist(), names };
+  const theirs = alignChecklist({ ...emptyChecklist(), ...saved?.state }, names);
   const marks = s => s.c.length + s.s.length;
   _clWeekKey = weekKey;
   _clRev = saved?.rev || 0;
   if (!saved) {
-    _clBase  = local?.base || empty;
-    _clState = { ...emptyChecklist(), ...local?.state };
+    _clBase  = alignChecklist(local?.base || empty, names);
+    _clState = alignChecklist({ ...emptyChecklist(), ...local?.state }, names);
   } else {
     _clBase = theirs;
     if (local?.base) _clState = mergeChecklist(local.base, local.state, theirs);
@@ -2648,26 +2650,75 @@ function clUseState(weekKey, saved) {
     else _clState = structuredClone(theirs);
     clSaveLocal();
     if (!sameChecklist(_clBase, _clState)) clSaveToDB();
+    if (clListChanged(saved.state)) clRefreshList();
   }
 }
-// Take in a newer saved checklist, keeping changes made here since `base`.
-// Returns whether anything on screen changed.
-function clReceive(saved, base = _clBase) {
-  if (!saved.state || (saved.rev && saved.rev <= _clRev)) return false;
-  const { emptyChecklist, mergeChecklist, sameChecklist } = window.ChecklistMerge;
-  const before = _clState;
-  _clState = mergeChecklist(base, before, saved.state);
-  _clBase  = { ...emptyChecklist(), ...saved.state };
-  _clRev   = saved.rev || _clRev;
-  clSaveLocal();
-  if (!sameChecklist(_clBase, _clState)) clSaveToDB();
-  if (sameChecklist(before, _clState)) return false;
+// Whether a saved checklist is for a different version of the list than the one shown.
+function clListChanged(state) {
+  return !!state?.names && !!_clState.names && !window.ChecklistMerge.sameNames(state.names, _clState.names);
+}
+// Load the week's list again after someone changed it, and move this device's marks
+// to it. Resolves to whether that worked.
+let _clRefreshing = null;
+function clRefreshList() {
+  _clRefreshing ??= clReloadList().catch(() => false).finally(() => { _clRefreshing = null; });
+  return _clRefreshing;
+}
+async function clReloadList() {
+  const week = _clWeekKey;
+  const event = /^event:(\d+)$/.exec(week);
+  for (let tries = 0; tries < 3; tries++) {
+    const saved = await clLoadFromDB(week);
+    if (!saved) return false;
+    let text;
+    if (event) {
+      const { events } = await fetchJSON('/api/special-events');
+      text = events.find(e => e.id === Number(event[1]))?.shopping_list_md || '';
+    } else {
+      const url = _manifest.files.shoppingList;
+      text = await fetchText(url + (url.includes('?') ? '&' : '?') + 'v=' + Date.now());
+    }
+    if (_clWeekKey !== week) return false;
+    // The list changed again between the two requests
+    if (saved.state?.names && !window.ChecklistMerge.sameNames(saved.state.names, window.ChecklistMerge.itemNames(text))) continue;
+    _listText = text;
+    if (event) {
+      const ev = _evEvents.find(e => e.id === Number(event[1]));
+      if (ev) ev.shopping_list_md = text;
+    } else {
+      _weeklyListText = text;
+      renderMD($('list-md-content'), text);
+    }
+    clUseState(week, saved, { state: _clState, base: _clBase });
+    clShowState();
+    return true;
+  }
+  return false;
+}
+// Redraw the checklist from _listText and _clState.
+function clShowState() {
   clParseMd(_listText);
   clApplyQtyOverrides();
   clApplyPriceOverrides();
   clRender();
   clUpdateTotals();
-  return true;
+}
+// Take in a newer saved checklist, keeping changes made here since `base`.
+function clReceive(saved, base = _clBase) {
+  if (!saved.state) return;
+  const { emptyChecklist, mergeChecklist, sameChecklist, alignChecklist } = window.ChecklistMerge;
+  const listChanged = clListChanged(saved.state);
+  const before = _clState;
+  if (!saved.rev || saved.rev > _clRev) {
+    _clBase  = alignChecklist({ ...emptyChecklist(), ...saved.state }, before.names);
+    _clState = mergeChecklist(base, before, _clBase);
+    _clRev   = saved.rev || _clRev;
+    clSaveLocal();
+    if (!sameChecklist(_clBase, _clState)) clSaveToDB();
+  }
+  const show = () => { if (!sameChecklist(before, _clState)) clShowState(); };
+  if (listChanged) clRefreshList().then(ok => ok || show());
+  else show();
 }
 // The same for a checklist that isn't the one in memory.
 function clReceiveStored(weekKey, state, base) {
@@ -2740,9 +2791,9 @@ async function clLoadWeek() {
   if (_clSaveTimer || _clSending) await clSaveToDBNow(); // a tap in the checklist that hasn't been sent yet
   const saved = await clLoadFromDB(week);
   if (!saved) throw new Error('the checklist could not be read');
+  _listText = _weeklyListText;
   clUseState(week, saved);
   try { _persistedPrices = await clFetchPrices(); } catch { /* keep the last known prices */ }
-  _listText = _weeklyListText;
   clParseMd(_listText);
   clApplyQtyOverrides();
   clApplyPriceOverrides();
@@ -2915,6 +2966,7 @@ async function clRenameItem(idx, oldName, newName) {
   if (_weeklyListText) _weeklyListText = _weeklyListText.split(oldName).join(newName);
   if (!weekDate) return;
   try {
+    await clSaveToDBNow(); // marks are matched by name, so send them under the old one
     const r = await fetch('/api/rename-list-item', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -2926,6 +2978,7 @@ async function clRenameItem(idx, oldName, newName) {
         // Invalidate xray cache so it re-fetches with updated names
         _xrayData = null;
       }
+      await clRefreshList();
     }
   } catch { /* best effort — local state already updated */ }
 }
@@ -2980,19 +3033,7 @@ async function clMoveItemStore(idx, newStore) {
     if (!r.ok) return;
     const data = await r.json();
     if (!data.updated) return;
-    // The item may have moved between store sections — re-fetch and re-parse
-    // rather than trying to patch the rendered groups in place.
-    const listUrl = _manifest?.files?.shoppingList;
-    if (listUrl) {
-      const bust = listUrl.includes('?') ? '&' : '?';
-      const t = await fetchText(listUrl + bust + 'v=' + Date.now());
-      _listText = t;
-      _weeklyListText = t;
-    }
-    clParseMd(_listText);
-    clApplyQtyOverrides();
-    clApplyPriceOverrides();
-    clRender();
+    await clRefreshList(); // the items are in a different order now
   } catch { /* best effort */ }
 }
 function clCopyURL() {

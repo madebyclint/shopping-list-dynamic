@@ -1,7 +1,7 @@
 // The Claude connector: signing in, the weekly shopping tools, events and
 // pantry, against a throwaway Postgres (see test-helpers/app.mjs).
 // Tests marked `todo` describe bugs that still exist; delete the `todo` when fixed.
-import { describe, test, before, after } from 'node:test';
+import { describe, test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { startApp, seedWeek, connectMcp, requester, skipReason, MCP_TOKEN } from '../test-helpers/app.mjs';
@@ -24,7 +24,11 @@ describe('connector', { skip: skipReason }, () => {
     req = requester(app);
   });
   after(async () => { await mcp?.close(); await app?.stop(); });
-  const cart = async key => (await req('GET', `/api/cart?week=${encodeURIComponent(key)}`)).body;
+  // Without `names`, which the server adds to say which items the positions mean.
+  const cart = async key => {
+    const { names, ...state } = (await req('GET', `/api/cart?week=${encodeURIComponent(key)}`)).body || {};
+    return names || Object.keys(state).length ? state : null;
+  };
 
   describe('signing in', () => {
     const redirect = 'https://claude.ai/api/mcp/auth_callback';
@@ -139,12 +143,65 @@ describe('connector', { skip: skipReason }, () => {
       assert.deepEqual(rest, restBefore);
     });
 
-    test('checks stay on the same items when the list is rewritten', { todo: 'checks are stored by position' }, async () => {
-      await req('POST', '/api/cart', { week: WEEK, state: { v: 1, c: [0], s: [], x: [] } }); // Grapes
-      await call('update_this_week', { shoppingListMd: LIST.replace('- Grapes', '- Apples — Ragu — $1.00\n- Grapes') });
-      const { c } = await cart(WEEK);
-      await call('update_this_week', { shoppingListMd: LIST });
-      assert.deepEqual(c, [1], 'Grapes moved to second place, so its check should too');
+    describe('when the list is rewritten', () => {
+      const before = { v: 1, c: [0], s: [1], x: [{ n: 'Ice', p: 1, st: 'c' }], qtys: { 0: 2 }, prices: { 0: 7 }, notes: { 0: 'red' } };
+      const store = LIST_MD => app.pool.query('UPDATE shopping_lists SET content_md = $1 WHERE week_date = $2', [LIST_MD, WEEK]);
+      const marked = async () => {
+        const { names, ...s } = (await req('GET', `/api/cart?week=${WEEK}`)).body;
+        const by = o => Object.fromEntries(Object.entries(o || {}).map(([i, v]) => [names[i], v]));
+        return { c: s.c.map(i => names[i]), s: s.s.map(i => names[i]), qtys: by(s.qtys), prices: by(s.prices), notes: by(s.notes), x: s.x };
+      };
+      const same = { c: ['grapes'], s: ['eggplant'], qtys: { grapes: 2 }, prices: { grapes: 7 }, notes: { grapes: 'red' }, x: before.x };
+      const TRIP = '# List\n\n## Shopping List by Trip\n\n### Aldi\n- Grapes (1 lb)\n- Eggplant\n- Limes\n\n### Target\n- Foil';
+      beforeEach(async () => { await store(LIST); await req('POST', '/api/cart', { week: WEEK, state: before }); });
+      after(() => store(LIST));
+
+      test('Claude adding an item above moves the marks with their items', async () => {
+        await call('update_this_week', { shoppingListMd: LIST.replace('- Grapes', '- Apples — Ragu — $1.00\n- Grapes') });
+        assert.deepEqual(await marked(), same);
+        assert.deepEqual((await cart(WEEK)).c, [1]);
+      });
+
+      test('a removed item loses its mark, and nothing else takes it', async () => {
+        await call('update_this_week', { shoppingListMd: LIST.replace(/- Grapes.*\n/, '') });
+        assert.deepEqual(await marked(), { c: [], s: ['eggplant'], qtys: {}, prices: {}, notes: {}, x: before.x });
+      });
+
+      test('moving an item to another store, from Claude or the app', async () => {
+        await store(TRIP);
+        await call('set_item_store', { name: 'Grapes', store: 'Target' });
+        assert.deepEqual(await marked(), same);
+        assert.notDeepEqual((await cart(WEEK)).c, [0], 'Grapes should have moved');
+        assert.equal((await req('PATCH', '/api/set-item-store', { weekDate: WEEK, name: 'Eggplant', store: 'Costco' })).status, 200);
+        assert.deepEqual(await marked(), same);
+      });
+
+      test('two items moved at once both move', async () => {
+        await store(TRIP);
+        await Promise.all([call('set_item_store', { name: 'Grapes', store: 'Target' }), call('set_item_store', { name: 'Limes', store: 'Costco' })]);
+        const { shoppingListMd } = await call('get_this_week');
+        assert.match(shoppingListMd, /### Target[^#]*Grapes/);
+        assert.match(shoppingListMd, /### Costco[^#]*Limes/);
+        assert.deepEqual(await marked(), same);
+      });
+
+      test('a renamed item keeps its marks', async () => {
+        await req('PATCH', '/api/rename-list-item', { weekDate: WEEK, oldName: 'Grapes', newName: 'Red grapes' });
+        const m = await marked();
+        assert.deepEqual([m.c, m.notes], [['red grapes'], { 'red grapes': 'red' }]);
+      });
+
+      test('a save from a phone still showing the old list goes to the right items', async () => {
+        const old = (await req('GET', `/api/cart?week=${WEEK}`)).body;
+        await call('update_this_week', { shoppingListMd: LIST.replace('- Grapes', '- Apples — Ragu — $1.00\n- Grapes') });
+        await req('POST', '/api/cart', { week: WEEK, base: old, state: { ...old, c: [0, 2] } }); // Limes, on the old list
+        assert.deepEqual((await marked()).c, ['grapes', 'limes']);
+      });
+
+      test('the names are not stored', async () => {
+        const { rows } = await app.pool.query('SELECT state FROM cart_state WHERE week_key = $1', [WEEK]);
+        assert.equal(rows[0].state.names, undefined);
+      });
     });
 
     test('get_meal_history lists the latest six weeks from the saved menus', async () => {

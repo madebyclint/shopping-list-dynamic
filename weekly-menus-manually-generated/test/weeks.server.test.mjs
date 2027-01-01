@@ -142,7 +142,8 @@ describe('weeks', { skip: skipReason }, () => {
       assert.equal(m.files.menu, 'menus/2027-02-01-menu.md');
       assert.equal(await menu(w.weekDate), undefined);
       assert.match(await list('2027-02-01'), /^# Shopping List — February 1\n/);
-      assert.deepEqual((await req('GET', '/api/cart?week=2027-02-01')).body, cart);
+      const { names, ...moved } = (await req('GET', '/api/cart?week=2027-02-01')).body;
+      assert.deepEqual(moved, cart);
       assert.equal((await req('GET', `/api/cart?week=${w.weekDate}`)).body, null);
       assert.equal((await app.pool.query('SELECT week_date FROM shopping_audits')).rows[0].week_date, '2027-02-01');
     });
